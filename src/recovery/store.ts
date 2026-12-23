@@ -9,6 +9,7 @@ export interface RecoveryStoreOptions {
   readonly maxRecordBytes?: number;
   readonly maxRecords?: number;
   readonly retentionMs?: number;
+  readonly pendingLeaseMs?: number;
 }
 
 export interface PreserveInput {
@@ -95,6 +96,7 @@ export class RecoveryStore {
   private readonly maxRecordBytes: number;
   private readonly maxRecords: number;
   private readonly retentionMs: number;
+  private readonly pendingLeaseMs: number;
 
   constructor(options: RecoveryStoreOptions) {
     this.directory = options.directory;
@@ -102,6 +104,7 @@ export class RecoveryStore {
     this.maxRecordBytes = boundedInteger(options.maxRecordBytes ?? 512 * 1024, "maxRecordBytes");
     this.maxRecords = boundedInteger(options.maxRecords ?? 2_000, "maxRecords");
     this.retentionMs = boundedInteger(options.retentionMs ?? 7 * 24 * 60 * 60 * 1_000, "retentionMs");
+    this.pendingLeaseMs = boundedInteger(options.pendingLeaseMs ?? 10 * 60 * 1_000, "pendingLeaseMs");
   }
 
   async preserve(input: PreserveInput): Promise<boolean> {
@@ -109,8 +112,8 @@ export class RecoveryStore {
   }
 
   /** Preserve the complete admitted batch in one durable transaction, or preserve none. */
-  async preserveBatch(inputs: readonly PreserveInput[]): Promise<boolean> {
-    if (!inputs.length) return false;
+  async preserveBatch(inputs: readonly PreserveInput[], planID?: string): Promise<boolean> {
+    if (!inputs.length || (planID !== undefined && !planID)) return false;
     const unique = new Map<string, PreserveInput>();
     for (const input of inputs) {
       if (hashText(input.original) !== input.sourceHash ||
@@ -122,24 +125,37 @@ export class RecoveryStore {
     }
     const db = await this.database();
     if (this.needsSweep) {
-      transaction(db, () => this.sweep(db));
+      transaction(db, () => this.safeSweep(db));
       this.needsSweep = false;
     }
     try { return transaction(db, () => {
+      const now = Date.now();
       const lookup = db.prepare(`SELECT ${planColumns}, original, external, bytes FROM recovery WHERE reference = ?`);
+      const pendingLookup = db.prepare("SELECT 1 FROM recovery_pending WHERE reference = ? LIMIT 1");
       const additions: { input: PreserveInput; bytes: number }[] = [];
       const reactivate: string[] = [];
+      // 新记录先挂到计划上；已提交记录保持独立，计划失败时不会误伤共享引用。
+      const pendingOwned: string[] = [];
+      const committed: string[] = [];
       let totalBytes = 0;
       for (const input of unique.values()) {
         const previous = lookup.get(input.reference);
         if (previous) {
           const valid = decodeRecord(previous, this.payloads!);
           if (!valid || valid.checkpoint !== input.checkpoint || valid.original !== input.original) return false;
-          if (!valid.active) reactivate.push(input.reference);
+          if (!valid.active) {
+            reactivate.push(input.reference);
+            if (planID) pendingOwned.push(input.reference);
+          } else if (planID) {
+            if (pendingLookup.get(input.reference)) pendingOwned.push(input.reference);
+          } else {
+            committed.push(input.reference);
+          }
         } else {
           const bytes = Buffer.byteLength(JSON.stringify(input));
           if (bytes > this.maxRecordBytes) return false;
           additions.push({ input, bytes });
+          if (planID) pendingOwned.push(input.reference);
           totalBytes += bytes;
         }
       }
@@ -147,7 +163,7 @@ export class RecoveryStore {
       // Incoming references stay pinned even if this batch reactivates a retired
       // record. The same SQLite write lock coordinates all sessions and processes.
       const retained = new Set(unique.keys());
-      if (!this.prune(db, Date.now(), retained, totalBytes, additions.length)) return false;
+      if (!this.prune(db, now, retained, totalBytes, additions.length)) return false;
       const insert = db.prepare(`INSERT INTO recovery (session_id, reference, identity, source_hash, checkpoint, checkpoint_hash, original, bytes, external)
         VALUES (?, ?, ?, ?, ?, ?, 'null', ?, 1)`);
       for (const { input, bytes } of additions) {
@@ -155,14 +171,19 @@ export class RecoveryStore {
         insert.run(input.identity.sessionID, input.reference,
           JSON.stringify(input.identity), input.sourceHash, JSON.stringify(input.checkpoint), hashText(input.checkpoint), bytes);
       }
-      const revive = db.prepare("UPDATE recovery SET retired_at = NULL WHERE reference = ?");
-      for (const reference of reactivate) revive.run(reference);
+      const activate = db.prepare("UPDATE recovery SET retired_at = NULL WHERE reference = ?");
+      for (const reference of [...reactivate, ...pendingOwned, ...committed]) activate.run(reference);
+      const clearPending = db.prepare("DELETE FROM recovery_pending WHERE reference = ?");
+      for (const reference of [...reactivate, ...committed]) clearPending.run(reference);
+      const attach = db.prepare(`INSERT INTO recovery_pending (plan_id, reference, created_at) VALUES (?, ?, ?)
+        ON CONFLICT(plan_id, reference) DO UPDATE SET created_at = excluded.created_at`);
+      for (const reference of pendingOwned) attach.run(planID!, reference, now);
       return true;
     }); } catch (error) {
       // A rolled-back batch may already have durable payloads. Reclaim only
       // uncommitted files under the same global lock, before another admission.
       this.needsSweep = true;
-      try { transaction(db, () => this.sweep(db)); this.needsSweep = false; } catch { /* Retry before the next write. */ }
+      try { transaction(db, () => this.safeSweep(db)); this.needsSweep = false; } catch { /* Retry before the next write. */ }
       throw error;
     }
   }
@@ -218,6 +239,54 @@ export class RecoveryStore {
     return record?.active === true && record.sourceHash === plan.sourceHash && record.checkpoint === plan.checkpoint;
   }
 
+  /**
+   * 确认计划已应用：事务内校验全部期望引用都存在、活跃，且要么归属当前有效计划，
+   * 要么已正式提交；任一不满足则不做修改并返回 false。
+   */
+  async commitPlan(planID: string, references: readonly string[]): Promise<boolean> {
+    if (!planID || !references.length) return false;
+    const expected = [...new Set(references)];
+    const db = await this.database();
+    const cutoff = Date.now() - this.pendingLeaseMs;
+    return transaction(db, () => {
+      const stored = db.prepare("SELECT retired_at FROM recovery WHERE reference = ?");
+      const owners = db.prepare("SELECT plan_id, created_at FROM recovery_pending WHERE reference = ?");
+      for (const reference of expected) {
+        const row = stored.get(reference);
+        if (!row || row.retired_at !== null) return false;
+        const pending = owners.all(reference);
+        if (!pending.length) continue;
+        if (!pending.some(owner => owner.plan_id === planID && Number(owner.created_at) > cutoff)) return false;
+      }
+      const clear = db.prepare("DELETE FROM recovery_pending WHERE reference = ?");
+      const activate = db.prepare("UPDATE recovery SET retired_at = NULL WHERE reference = ?");
+      for (const reference of expected) {
+        clear.run(reference);
+        activate.run(reference);
+      }
+      return true;
+    });
+  }
+
+  /** 确定计划未应用时释放其独占的待提交记录；共享或已提交记录不受影响。 */
+  async releasePlan(planID: string): Promise<void> {
+    if (!planID) return;
+    const db = await this.database();
+    const now = Date.now();
+    transaction(db, () => {
+      const references = db.prepare("SELECT DISTINCT reference FROM recovery_pending WHERE plan_id = ?").all(planID)
+        .map(row => String(row.reference));
+      if (!references.length) return;
+      db.prepare("DELETE FROM recovery_pending WHERE plan_id = ?").run(planID);
+      const stillPending = db.prepare("SELECT 1 FROM recovery_pending WHERE reference = ? LIMIT 1");
+      const retire = db.prepare("UPDATE recovery SET retired_at = ? WHERE reference = ? AND retired_at IS NULL");
+      for (const reference of references) {
+        if (!stillPending.get(reference)) retire.run(now, reference);
+      }
+      this.prune(db, now);
+    });
+  }
+
   /** Pass complete history and only the plans observed when that history was captured. */
   async reconcile(sessionID: string, activeReferences: ReadonlySet<string>, observedReferences: ReadonlySet<string>): Promise<void> {
     const db = await this.database();
@@ -225,9 +294,18 @@ export class RecoveryStore {
     transaction(db, () => {
       const reactivate = db.prepare("UPDATE recovery SET retired_at = NULL WHERE session_id = ? AND reference = ? AND retired_at IS NOT NULL");
       const retire = db.prepare("UPDATE recovery SET retired_at = ? WHERE session_id = ? AND reference = ? AND retired_at IS NULL");
-      for (const reference of activeReferences) reactivate.run(sessionID, reference);
+      const clearPending = db.prepare(`DELETE FROM recovery_pending WHERE reference = ?
+        AND reference IN (SELECT reference FROM recovery WHERE session_id = ?)`);
+      for (const reference of activeReferences) {
+        reactivate.run(sessionID, reference);
+        // 历史中出现引用即视为已提交，避免后续计划释放时误退役；仅限当前会话。
+        clearPending.run(reference, sessionID);
+      }
       for (const reference of observedReferences) {
-        if (!activeReferences.has(reference)) retire.run(now, sessionID, reference);
+        if (!activeReferences.has(reference)) {
+          retire.run(now, sessionID, reference);
+          clearPending.run(reference, sessionID);
+        }
       }
       this.prune(db, now);
     });
@@ -236,12 +314,14 @@ export class RecoveryStore {
   async deleteSession(sessionID: string): Promise<void> {
     const db = await this.database();
     transaction(db, () => {
+      const clearPending = db.prepare("DELETE FROM recovery_pending WHERE reference = ?");
       for (const row of db.prepare("SELECT reference, external FROM recovery WHERE session_id = ?").all(sessionID)) {
+        clearPending.run(String(row.reference));
         if (row.external === 1) this.payloads!.remove(sessionID, String(row.reference));
       }
       db.prepare("DELETE FROM recovery WHERE session_id = ?").run(sessionID);
       db.prepare("DELETE FROM recovery_expired WHERE session_id = ?").run(sessionID);
-      this.sweep(db);
+      this.safeSweep(db);
     });
   }
 
@@ -252,13 +332,28 @@ export class RecoveryStore {
     this.connection = undefined;
   }
 
+  private expirePending(db: DatabaseSync, now: number): void {
+    const cutoff = now - this.pendingLeaseMs;
+    // 只退役没有任何新鲜归属的过期待提交记录；被其他计划共享的记录继续受保护。
+    const stale = db.prepare(`SELECT DISTINCT p.reference FROM recovery_pending p
+      WHERE p.created_at <= ? AND NOT EXISTS (
+        SELECT 1 FROM recovery_pending q WHERE q.reference = p.reference AND q.created_at > ?
+      )`).all(cutoff, cutoff);
+    db.prepare("DELETE FROM recovery_pending WHERE created_at <= ?").run(cutoff);
+    const retire = db.prepare("UPDATE recovery SET retired_at = ? WHERE reference = ? AND retired_at IS NULL");
+    for (const row of stale) retire.run(now, String(row.reference));
+    db.prepare("DELETE FROM recovery_pending WHERE reference NOT IN (SELECT reference FROM recovery)").run();
+  }
+
   private prune(db: DatabaseSync, now: number, retained: ReadonlySet<string> = new Set(), incomingBytes = 0, incomingCount = 0): boolean {
+    this.expirePending(db, now);
     const usage = db.prepare("SELECT COALESCE(SUM(bytes), 0) AS bytes, COUNT(*) AS count FROM recovery").get() as
       { bytes: number; count: number };
     let bytes = usage.bytes + incomingBytes, count = usage.count + incomingCount;
     const pressure = bytes > this.maxBytes || count > this.maxRecords;
     const targetBytes = Math.floor(this.maxBytes * 0.8), targetCount = Math.floor(this.maxRecords * 0.8);
     const remove = db.prepare("DELETE FROM recovery WHERE reference = ?");
+    const clearPending = db.prepare("DELETE FROM recovery_pending WHERE reference = ?");
     // rowid records insertion age, independent of reads and retirement order.
     for (const row of db.prepare("SELECT session_id, reference, bytes, external, retired_at FROM recovery WHERE retired_at IS NOT NULL ORDER BY rowid").all()) {
       if (retained.has(String(row.reference))) continue;
@@ -267,6 +362,7 @@ export class RecoveryStore {
       if (!expired && !needed) continue;
       if (row.external === 1) this.payloads!.remove(String(row.session_id), String(row.reference));
       db.prepare("INSERT OR REPLACE INTO recovery_expired (session_id, reference) VALUES (?, ?)").run(String(row.session_id), String(row.reference));
+      clearPending.run(String(row.reference));
       remove.run(String(row.reference));
       bytes -= Number(row.bytes);
       count--;
@@ -281,6 +377,13 @@ export class RecoveryStore {
     const known = new Set(db.prepare("SELECT session_id, reference FROM recovery WHERE external = 1").all()
       .map(row => this.payloads!.key(String(row.session_id), String(row.reference))));
     this.payloads!.sweep(known);
+  }
+
+  /** 索引为空且已有原文时先隔离副本，禁止把索引丢失误当成可清理的孤儿文件。 */
+  private safeSweep(db: DatabaseSync): void {
+    const indexed = db.prepare("SELECT 1 FROM recovery LIMIT 1").get();
+    if (!indexed) this.payloads!.quarantineExisting();
+    this.sweep(db);
   }
 
   private database(): Promise<DatabaseSync> {
@@ -319,15 +422,23 @@ export class RecoveryStore {
           reference TEXT NOT NULL,
           PRIMARY KEY (session_id, reference)
         ) STRICT;
+        CREATE TABLE IF NOT EXISTS recovery_pending (
+          plan_id TEXT NOT NULL,
+          reference TEXT NOT NULL,
+          created_at INTEGER NOT NULL,
+          PRIMARY KEY (plan_id, reference)
+        ) STRICT;
         CREATE INDEX IF NOT EXISTS recovery_session ON recovery (session_id);
         CREATE INDEX IF NOT EXISTS recovery_expiry ON recovery (retired_at) WHERE retired_at IS NOT NULL;
+        CREATE INDEX IF NOT EXISTS recovery_pending_reference ON recovery_pending (reference);
+        CREATE INDEX IF NOT EXISTS recovery_pending_age ON recovery_pending (created_at);
       `);
       transaction(db, () => {
         const columns = db.prepare("PRAGMA table_info(recovery)").all();
         if (!columns.some(column => column.name === "external")) db.exec("ALTER TABLE recovery ADD COLUMN external INTEGER NOT NULL DEFAULT 0");
         // Inline rows remain authoritative after a crash during migration.
         // Remove any partial uncommitted files before trying those writes again.
-        this.sweep(db);
+        this.safeSweep(db);
         const migrated = db.prepare("UPDATE recovery SET original = 'null', external = 1 WHERE reference = ?");
         for (const row of db.prepare(`SELECT ${planColumns}, original, external, bytes FROM recovery WHERE external = 0 ORDER BY rowid`).all()) {
           const record = decodeRecord(row, this.payloads!);
@@ -335,7 +446,7 @@ export class RecoveryStore {
           this.payloads!.write(record.identity.sessionID, record.reference, record.original);
           migrated.run(record.reference);
         }
-        this.sweep(db);
+        this.safeSweep(db);
         this.prune(db, Date.now());
       });
       return db;

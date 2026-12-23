@@ -82,20 +82,36 @@ export async function privateArchivePath(base: string): Promise<string> {
       throw new Error("Unexpected or non-private recovery entry");
     }
   };
-  for (const entry of await readdir(directory)) {
-    const path = join(directory, entry);
-    if (archiveFiles.has(entry)) { await check(path, false); continue; }
-    if (entry !== "sessions") throw new Error("Unexpected recovery entry");
-    await check(path, true);
-    for (const session of await readdir(path)) {
+  const checkPayloadTree = async (root: string) => {
+    for (const session of await readdir(root)) {
       if (!sessionDirectory.test(session)) throw new Error("Unexpected recovery session");
-      const sessionPath = join(path, session);
+      const sessionPath = join(root, session);
       await check(sessionPath, true);
       for (const file of await readdir(sessionPath)) {
         if (!payloadFile.test(file)) throw new Error("Unexpected recovery payload");
         await check(join(sessionPath, file), false);
       }
     }
+  };
+  for (const entry of await readdir(directory)) {
+    const path = join(directory, entry);
+    if (archiveFiles.has(entry)) { await check(path, false); continue; }
+    if (entry === "sessions") {
+      await check(path, true);
+      await checkPayloadTree(path);
+      continue;
+    }
+    if (entry === "quarantine") {
+      await check(path, true);
+      for (const incident of await readdir(path)) {
+        if (!/^incident-\d+-[0-9a-f]+$/.test(incident)) throw new Error("Unexpected recovery quarantine");
+        const incidentPath = join(path, incident);
+        await check(incidentPath, true);
+        await checkPayloadTree(incidentPath);
+      }
+      continue;
+    }
+    throw new Error("Unexpected recovery entry");
   }
 
   if (process.platform === "win32") {

@@ -12,7 +12,8 @@ export { spanMarker, isSpanCheckpoint } from "./checkpoint.ts"
 type Message = SessionContext["messages"][number]
 type IndexedCandidate = Candidate & { index: number }
 type Target = { index: number; partIndex: number; messageID: string; callID: string; tool: string; text: string; exit?: number }
-type Unit = { start: number; end: number; targets: Target[] }
+/** archivable 表示片段中的并行结果全部受支持且可重写，整段原文不会夹带受保护结果。 */
+type Unit = { start: number; end: number; targets: Target[]; archivable: boolean }
 type Replacement = { messageOffset: number; partIndex: number; text: string }
 type Recipe = { version: 1; replacements: Replacement[] }
 export type Span = PreserveInput & { start: number; end: number; lastChanged: number; saved: number; suffix: number }
@@ -54,7 +55,7 @@ function units(messages: readonly Message[], selectedMessageIDs: ReadonlySet<str
     if (!calls.length) {
       const text = message.content.filter(part => part.type === "text")
       if (text.length === 1 && !hasProviderMetadata(message) && !hasProviderMetadata(text[0]!)) {
-        eligible.push({ start, end: start + 1, targets: [{ index: start, partIndex: message.content.indexOf(text[0]!),
+        eligible.push({ start, end: start + 1, archivable: true, targets: [{ index: start, partIndex: message.content.indexOf(text[0]!),
           messageID: message.id, callID: "text", tool: "assistant_text", text: text[0]!.text }] })
       }
       continue
@@ -64,6 +65,7 @@ function units(messages: readonly Message[], selectedMessageIDs: ReadonlySet<str
     if (calls.some(call => call.providerExecuted || !call.id || callIDs.get(call.id) !== 1 || resultIDs.get(call.id) !== 1)) continue
     const pending = new Map(calls.map(call => [call.id, call]))
     const targets: Target[] = []
+    let archivable = true
     let end = start + 1
     let valid = true
     while (pending.size && end < messages.length) {
@@ -77,12 +79,16 @@ function units(messages: readonly Message[], selectedMessageIDs: ReadonlySet<str
         const wire = visibleToolText(part)
         if (wire && supportedTools.has(part.name) && canRewriteToolResult(resultMessage, part)) {
           targets.push({ index: end, partIndex, messageID: message.id, callID: part.id, tool: part.name, ...wire })
+        } else {
+          // 受保护、不受支持或无法读取文本的并行结果只能原样保留，不能让整段归档把它写入原文。
+          // 回放仍依赖下方配对结果，所以这里只标记不可归档，不破坏工具配对。
+          archivable = false
         }
       }
       if (!valid) break
       end++
     }
-    if (valid && !pending.size) eligible.push({ start, end, targets })
+    if (valid && !pending.size) eligible.push({ start, end, targets, archivable })
   }
   return eligible
 }
@@ -123,14 +129,16 @@ export function planSpans(sessionID: string, messages: readonly Message[], avail
   }
   const placeholderReference = "lc1_" + "0".repeat(32)
   const groups = units(messages, new Set(available.map(candidate => candidate.identity.messageID))).flatMap(group => {
-    let matched = false
+    // 混合片段只要含受保护或不应归档的并行结果，就默认不生成整段归档；旧记录回放不受此限制。
+    if (!group.archivable) return []
+    let matched = 0
     const entries = group.targets.flatMap(target => {
       const candidate = candidates.get(key(target.index, target.callID))
       if (candidate?.identity.sessionID !== sessionID || candidate.identity.messageID !== target.messageID ||
           candidate.identity.tool !== target.tool) return []
       const result = options.eligibleResults?.get(candidate) ?? eligibleResult(candidate)
       if (!result || result.sourceText !== target.text || !matchingExitNotice(candidate, target.exit)) return []
-      matched = true
+      matched++
       const entry = checkpointEntry(result)
       const rendered = checkpointHeading(placeholderReference) + "\n" + entry
       const sourceTokens = options.estimateTokens(target.text)
@@ -139,7 +147,8 @@ export function planSpans(sessionID: string, messages: readonly Message[], avail
           !smallerText(target.text, rendered) || !Number.isFinite(saved) || saved <= 0) return []
       return [{ target, entry, sourceTokens, saved, characters: [...rendered].length }]
     })
-    return matched ? [{ ...group, entries }] : []
+    // 每个并行结果都必须匹配到通过资格校验的候选，否则未匹配的原文仍会被整段归档。
+    return group.targets.length > 0 && matched === group.targets.length ? [{ ...group, entries }] : []
   })
   type Interval = { first: number; after: number; start: number; end: number; saved: number; suffix: number }
   type Selection = { interval: Interval; next: Selection | undefined }

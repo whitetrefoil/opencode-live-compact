@@ -246,7 +246,7 @@ async function writePluginFixture(root: string, directory: string, baseURL: stri
   }));
 }
 
-test("stock OpenCode 2.2.6 applies completed-turn cuts, recalls originals and resumes after native compaction", { timeout: 160_000 }, async (t) => {
+test("stock OpenCode applies completed-turn cuts, recalls originals and resumes after native compaction", { timeout: 160_000 }, async (t) => {
   const root = await mkdtemp(join(tmpdir(), "opencode-live-compact-integration-"));
   t.after(() => rm(root, { recursive: true, force: true, maxRetries: 3 }));
   const provider = await scriptedProvider();
@@ -917,11 +917,14 @@ test("stock OpenCode shell produces recoverable Node and TypeScript failure card
       assert.equal((await prompt(host.client, session.id, stage+1, signal)).outcome, "succeeded");
       const next = provider.requests.get(stage+1)![0]!;
       const before = contentText(result(original, id))!, after = contentText(result(next, id))!;
-      const details = JSON.stringify({ id, first: before?.slice(0, 100), last: before?.slice(-100), after: after?.slice(0, 250) });
+      const details = JSON.stringify({ id, version: host.version, first: before?.slice(0, 100), last: before?.slice(-100), after: after?.slice(0, 250) });
       assert.ok(before?.includes(expected), details);
-      const exit = /Exited with code ([12])$/.exec(before)?.[1];
-      assert.ok(exit && (id === "call_tsc" || exit === "1"), details);
-      assert.ok(after?.endsWith("Exited with code " + exit), details);
+      // 2.2.6 与 2.6.7 的退出提示分别使用两种固定格式，且替换后必须原样保留。
+      const notice = /(?:^|\n)(Exited with code ([12])|Exit code: ([12]))$/.exec(before);
+      const exitNotice = notice?.[1];
+      const exit = notice?.[2] ?? notice?.[3];
+      assert.ok(exit && exitNotice && (id === "call_tsc" || exit === "1"), details);
+      assert.ok(after?.endsWith(exitNotice), details);
       assert.ok(after?.includes("Host exit " + exit) && after.includes(expected) && after.length < before.length, details);
       assert.match(after, /live_compact_recall/);
     }

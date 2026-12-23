@@ -51,6 +51,16 @@ function protectedPath(path: string): boolean {
   return parts.some((part) => protectedDirectories.test(part)) || protectedNames.test(parts.at(-1) ?? "");
 }
 
+// OpenCode 2.2.6 用 "Exited with code N" 表示非零退出，2.6.7 改为
+// "Exit code: N"。两种提示都必须整块严格匹配，且与 metadata.exit 一致。
+const exitNoticePattern = /^(?:Exited with code ([1-9]\d*)|Exit code: ([1-9]\d*))$/;
+function parseExitNotice(text: string): number | undefined {
+  const match = exitNoticePattern.exec(text);
+  if (!match) return;
+  const exit = Number(match[1] ?? match[2]);
+  return Number.isSafeInteger(exit) && exit > 0 ? exit : undefined;
+}
+
 function originalText({ identity, tool }: Candidate): string | undefined {
   if (tool.id !== identity.callID || tool.name !== identity.tool || tool.executed === true) return;
   if (tool.state.status !== "completed") return;
@@ -58,8 +68,9 @@ function originalText({ identity, tool }: Candidate): string | undefined {
     const [output, notice] = tool.state.content;
     const exit = tool.state.metadata?.exit;
     if (tool.name !== "shell" || tool.state.content.length !== 2 || output?.type !== "text" || notice?.type !== "text" ||
+        typeof output.text !== "string" || typeof notice.text !== "string" ||
         Object.keys(output).length !== 2 || Object.keys(notice).length !== 2 || typeof exit !== "number" ||
-        !Number.isSafeInteger(exit) || exit <= 0 || notice.text !== `Exited with code ${exit}`) return;
+        !Number.isSafeInteger(exit) || exit <= 0 || parseExitNotice(notice.text) !== exit) return;
   }
   const item = tool.state.content[0];
   if (item?.type === "text") return item.text;
@@ -176,11 +187,11 @@ export function visibleToolText(part: WireToolResult): { text: string; exit?: nu
   if (result.type === "text" && typeof result.value === "string") return { text: result.value };
   if (part.name !== "shell" || result.type !== "content" || result.value.length !== 2) return;
   const [output, notice] = result.value;
-  if (output?.type !== "text" || notice?.type !== "text" ||
+  if (output?.type !== "text" || notice?.type !== "text" || typeof output.text !== "string" || typeof notice.text !== "string" ||
       Object.keys(output).length !== 2 || Object.keys(notice).length !== 2) return;
-  const match = /^Exited with code ([1-9]\d*)$/.exec(notice.text);
-  if (!match || !Number.isSafeInteger(Number(match[1]))) return;
-  return { text: output.text, exit: Number(match[1]) };
+  const exit = parseExitNotice(notice.text);
+  if (exit === undefined) return;
+  return { text: output.text, exit };
 }
 
 export function replaceToolText(part: WireToolResult, text: string): WireToolResult {

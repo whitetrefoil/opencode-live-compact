@@ -53,6 +53,22 @@ test("real Node TAP output retains every failed block verbatim across individual
     assert.ok(cut.replacement.includes(cut.reference) && cut.replacement.includes("offset 0"));
     assert.ok(cut.estimatedSavingsTokens > 0 && Buffer.byteLength(cut.replacement) < Buffer.byteLength(source));
   }
+  // OpenCode 2.6.7 把退出提示作为第二个文本块，卡片仍须保留全部失败诊断。
+  const currentNotice = candidate(nodeCommand + " sample.mjs", source, 1, "tap-current");
+  Object.assign(currentNotice.tool.state, { content: [
+    { type: "text", text: source }, { type: "text", text: "Exit code: 1" }] });
+  const currentCut = reduce(currentNotice, estimateTokens, 1000);
+  assert.ok(currentCut);
+  assert.match(currentCut.replacement, /69 tests, 65 passed, 2 failed, 1 skipped, 0 cancelled, 1 TODO/);
+  assert.ok(currentCut.replacement.includes(failure));
+  assert.equal(currentCut.sourceText, source);
+  assert.ok(currentCut.replacement.includes(currentCut.reference) && currentCut.replacement.includes("offset 0"));
+  const currentPart = { type: "tool-result", id: "tap-current", name: "shell", result: { type: "content", value: [
+    { type: "text", text: source }, { type: "text", text: "Exit code: 1" }] } } as const;
+  const currentReplacement = replaceToolText(currentPart, currentCut.replacement);
+  assert.equal(currentReplacement.result.type, "content");
+  assert.deepEqual([...currentReplacement.result.value], [
+    { type: "text", text: currentCut.replacement }, { type: "text", text: "Exit code: 1" }]);
   const messages: SessionContext["messages"] = [];
   const targets = ["1","2"].map(id => {
     const entry = candidate(nodeCommand, source, 1, id);
@@ -142,4 +158,47 @@ test("the stock shell exit part is preserved exactly and signed, stale, and unkn
   for (const command of ["tsc --pretty true | tee build.txt", "node --test --test-reporter=spec sample.mjs || true"]) {
     assert.equal(eligibleResult(candidate(command, "✖ broken behaviour", 0)), undefined);
   }
+});
+
+test("OpenCode 2.6.7 的退出提示被严格解析并保留真实提示和诊断", () => {
+  const diagnostic = "error TS5058: The specified path does not exist.";
+  const candidateWithNotice = candidate(tscCommand, diagnostic, 2);
+  const state = candidateWithNotice.tool.state;
+  assert.equal(state.status, "completed");
+  const outputPart = { type: "text", text: diagnostic } as const;
+  const noticePart = { type: "text", text: "Exit code: 2" } as const;
+  Object.assign(state, { content: [outputPart, noticePart] });
+  const part = { type: "tool-result", id: "1", name: "shell", result: { type: "content", value: [
+    outputPart, noticePart] } } as const;
+  const value = visibleToolText(part);
+  assert.deepEqual(value, { text: diagnostic, exit: 2 });
+  const result = eligibleResult(candidateWithNotice);
+  const report = result?.report;
+  assert.ok(report);
+  assert.match(report.text, /TypeScript reported 1 diagnostic\. Host exit 2\./);
+  assert.ok(report.text.includes(diagnostic));
+  assert.ok(matchingExitNotice(candidateWithNotice, value?.exit));
+  assert.equal(matchingExitNotice(candidateWithNotice, 1), false);
+  assert.equal(matchingExitNotice(candidateWithNotice, undefined), false);
+  const replacement = replaceToolText(part, "checkpoint");
+  assert.equal(replacement.result.type, "content");
+  assert.deepEqual([...replacement.result.value], [{ type: "text", text: "checkpoint" }, noticePart]);
+  // 两种格式都只接受与 metadata.exit 一致的非零安全整数。
+  for (const malformed of ["Exit code: 0", "Exit code: unknown", "Exit code: 137 (SIGKILL)",
+    "Exit code: 02", "Exit code:2", "Exit code: 2 ", "exit code: 2", "Exit code: 999999999999999999999",
+    "Exited with code 0", "Exited with code 02", "Exited with code 2 ", "Exited with code 2 extra",
+    "Exit code: 2\n", ""]) {
+    Object.assign(state, { content: [outputPart, { type: "text", text: malformed }] });
+    assert.equal(eligibleResult(candidateWithNotice), undefined, malformed);
+    const badPart = { ...part, result: { ...part.result, value: [outputPart, { type: "text" as const, text: malformed }] } };
+    assert.equal(visibleToolText(badPart), undefined, malformed);
+  }
+  Object.assign(state, { content: [outputPart, noticePart], metadata: { truncated: false, exit: 3 } });
+  assert.equal(eligibleResult(candidateWithNotice), undefined);
+  const extraKeys = structuredClone(part);
+  Object.assign(extraKeys.result.value[1], { extra: true });
+  assert.equal(visibleToolText(extraKeys), undefined);
+  const signed = structuredClone(part);
+  Object.assign(signed.result.value[1], { providerMetadata: { test: { signature: "retain" } } });
+  assert.equal(visibleToolText(signed), undefined);
 });

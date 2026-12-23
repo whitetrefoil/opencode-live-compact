@@ -52,6 +52,7 @@ The goal is **lower context growth with useful prompt-cache reuse**. Editing a s
 - User requirements, system instructions, active or interrupted work, and recent tool rounds.
 - Reasoning, tool-call arguments, identifiers, and valid call/result relationships.
 - Unsupported or ambiguous output, failure details, existing checkpoints, and their active recovery references.
+- Any parallel tool round that contains a protected, unsupported, or otherwise unrewritable result: no new span is archived from that round. The protected result stays in context unchanged — excluding it from a span archive is not redaction.
 
 OpenCode's automatic compaction stays enabled. The plugin can resume after native compaction. Switching provider or model uses OpenCode's fallback to original history.
 
@@ -59,7 +60,7 @@ OpenCode's automatic compaction stays enabled. The plugin can resume after nativ
 
 ## Quick start
 
-Use **Node.js 22.18+** and stock **OpenCode 2.2.6**, the version covered by our tests.
+Use **Node.js 22.18+** and stock **OpenCode 2.2.6 or 2.6.7**; the integration gate accepts only those two versions. The current checkout is **not yet published to npm** — the npm instructions below install the published release, so use the local checkout section for the behavior described in this README.
 
 ### Install from npm
 
@@ -107,7 +108,7 @@ Replace the path with your checkout. On Windows, use a path such as `E:/projects
 
 Set overrides in the plugin entry's `options` object. [All configuration options →](docs/architecture.md#configuration)
 
-Recovery files live in private per-session directories. Before a backup would exceed the shared budget, cleanup removes the oldest retired backups toward 80% usage. Active checkpoints stay protected; if they leave insufficient room, the plugin keeps the full context.
+Recovery files live in private per-session directories. Before a backup would exceed the shared budget, cleanup removes the oldest retired backups toward 80% usage. Active checkpoints stay protected; if they leave insufficient room, the plugin keeps the full context. Archives saved for a queued replacement stay pending until that replacement is applied or released (built-in 10-minute lease, not a plugin option): a failed or abandoned plan retires only records it exclusively owns, shared and already-committed records are kept, and an expired lease is reclaimed the same way on a later prune — payload deletion still follows the retention and capacity rules above. If the catalog is empty while payload files remain, those session directories are moved intact to `quarantine/incident-…/` instead of being swept. There is no automatic re-indexing or recall from quarantine: manual recovery is limited to reading the preserved payload files directly, and moving them back while the index is still empty will quarantine them again on the next sweep.
 
 ## Checking plugin status
 
@@ -123,7 +124,7 @@ npm test
 npm run test:integration
 ```
 
-Integration tests launch stock OpenCode 2.2.6 with a local scripted provider. They verify completed-turn timing, prefix preservation, exact recall, restart, backup failure, and continued operation after native compaction without paid model calls.
+Integration tests launch stock OpenCode **2.2.6 or 2.6.7** (the gate accepts only those two) with a local scripted provider. They verify completed-turn timing, prefix preservation, exact recall, restart, backup failure, and continued operation after native compaction without paid model calls. Shell exit notices follow each host's format — `Exited with code N` on 2.2.6, `Exit code: N` on 2.6.7 — and are accepted only when the whole notice matches strictly and equals the recorded exit code.
 
 The benchmark runner supports four suites:
 
@@ -138,7 +139,7 @@ The benchmark runner supports four suites:
 
 ## Benchmark results
 
-**150 programming exercises + 20 dependent React tasks.** Each suite used one continuous session per version, stock OpenCode **2.2.6**, **GPT-6 Luna**, and identical tasks and defaults. Run in Daytona on November 9, 2026.
+**150 programming exercises + 20 dependent React tasks.** Each suite used one continuous session per version, stock OpenCode **2.2.6**, **GPT-6 Luna**, and identical tasks and defaults. Run in Daytona on November 9, 2026. This historical comparison used 2.2.6 only; it is not a 2.6.7 result.
 
 ![Side-by-side results: both versions passed Aider 150/150 and Web-Bench 20/20. Live Compact estimated API cost was 14.3% and 42.1% lower respectively.](docs/assets/benchmarks-en.svg)
 

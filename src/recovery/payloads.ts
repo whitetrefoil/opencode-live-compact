@@ -1,4 +1,5 @@
-import { closeSync, constants, fstatSync, fsyncSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, rmdirSync, unlinkSync, writeFileSync } from "node:fs";
+import { randomBytes } from "node:crypto";
+import { closeSync, constants, fstatSync, fsyncSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, renameSync, rmdirSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { hashText, isRecoveryReference } from "./integrity.ts";
 
@@ -122,6 +123,52 @@ export class RecoveryPayloads {
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
     }
+  }
+
+  /**
+   * 索引为空但原文目录非空时，将整个会话目录移入可恢复隔离区。
+   * 返回是否发生了隔离；保留目录权限与文件内容，不做删除。
+   */
+  quarantineExisting(): boolean {
+    this.checkRoot();
+    try { this.check(this.root, true); } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
+      throw error;
+    }
+    const sessions: string[] = [];
+    for (const session of readdirSync(this.root)) {
+      if (!/^session-[0-9a-f]{64}$/.test(session)) throw new Error("Unexpected recovery session directory");
+      const directory = join(this.root, session);
+      this.check(directory, true);
+      let hasPayload = false;
+      for (const file of readdirSync(directory)) {
+        if (!/^lc1_[0-9a-f]{32}\.json$/.test(file)) throw new Error("Unexpected recovery payload");
+        this.check(join(directory, file), false);
+        hasPayload = true;
+      }
+      if (hasPayload) sessions.push(session);
+    }
+    if (!sessions.length) return false;
+    const quarantineRoot = join(this.archiveRoot, "quarantine");
+    try { mkdirSync(quarantineRoot, { mode: 0o700 }); } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+    }
+    this.check(quarantineRoot, true);
+    const incident = join(quarantineRoot, `incident-${Date.now()}-${randomBytes(4).toString("hex")}`);
+    mkdirSync(incident, { mode: 0o700 });
+    this.check(incident, true);
+    try {
+      for (const session of sessions) renameSync(join(this.root, session), join(incident, session));
+    } catch (error) {
+      // 已移入的文件保留在隔离区，剩余目录留待下次打开继续隔离。
+      try { if (!readdirSync(incident).length) rmdirSync(incident); } catch { /* 保留现场 */ }
+      throw error;
+    }
+    this.syncDirectory(incident);
+    this.syncDirectory(quarantineRoot);
+    this.syncDirectory(this.root);
+    this.syncDirectory(this.archiveRoot);
+    return true;
   }
 
   /** Reclaim files from interrupted, uncommitted writes while no writer can race. */

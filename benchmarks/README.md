@@ -1,8 +1,8 @@
 # Run the four benchmarks
 
-Completed comparisons: [Aider · 150 exercises](results/2026-11-09-aider-150/README.md) · [Web-Bench React · 20 tasks](results/2026-11-09-webbench-react-20/README.md). Both include logs, source data, and offline verification.
+Completed comparisons: [Aider · 150 exercises](results/2026-11-09-aider-150/README.md) · [Web-Bench React · 20 tasks](results/2026-11-09-webbench-react-20/README.md). Both include logs, source data, and offline verification. Those completed comparisons ran on OpenCode **2.2.6 only**; they are not 2.6.7 measurements.
 
-Every live command compares **Original OpenCode** with **Live Compact**, using the same model and ordered prompts, separate workspaces, and one continuous session per version. Both keep stock OpenCode **2.2.6** compaction and output defaults.
+Every live command compares **Original OpenCode** with **Live Compact**, using the same model and ordered prompts, separate workspaces, and one continuous session per version. Both keep stock OpenCode compaction and output defaults. The runner's version gate — shared with the integration tests — accepts only OpenCode **2.2.6 or 2.6.7**, records the actual host version as `opencodeVersion` in each arm's result, and launches the host with `HOME`, `USERPROFILE`, the `XDG_*` directories, and `TMP`/`TEMP`/`TMPDIR` redirected into its isolated profile.
 
 | Suite | What it runs | Acceptance checks |
 | --- | --- | --- |
@@ -17,7 +17,7 @@ Use an explicit suite name: `--suite all` currently runs **Short and SemVer only
 
 ## Setup once
 
-Run commands from this repository's root. Use Node.js **22.18 or newer** and install stock OpenCode **2.2.6** for live runs.
+Run commands from this repository's root. Use Node.js **22.18 or newer** and install stock OpenCode **2.2.6 or 2.6.7** (the runner rejects other versions) for live runs.
 
 ```sh
 npm ci

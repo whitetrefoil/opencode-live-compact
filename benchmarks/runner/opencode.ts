@@ -11,6 +11,13 @@ import type { OpenCodeClient } from "@opencode/client";
 
 const inherited = ["PATH", "SystemRoot", "WINDIR", "COMSPEC", "PATHEXT", "TMP", "TEMP", "LANG", "LC_ALL", "TERM"];
 
+// 只接受经过验证的宿主版本，避免基准与实际记录版本漂移。
+export const openCodeVersions = ["2.2.6", "2.6.7"] as const;
+export type OpenCodeVersion = (typeof openCodeVersions)[number];
+export function isSupportedOpenCodeVersion(version: string): version is OpenCodeVersion {
+  return (openCodeVersions as readonly string[]).includes(version);
+}
+
 export function commandEnvironment(): NodeJS.ProcessEnv {
   return Object.fromEntries(inherited.flatMap(name => process.env[name] ? [[name, process.env[name]]] : []));
 }
@@ -45,13 +52,21 @@ export async function startOpenCode(options: {
 }) {
   const { directory, profile, signal } = options;
   signal?.throwIfAborted();
+  // 宿主 HOME、XDG 与临时目录全部收进隔离 profile，避免读写用户配置或服务。
   await mkdir(profile, { recursive: true, mode: 0o700 });
+  await mkdir(join(profile, "home"), { recursive: true, mode: 0o700 });
+  await mkdir(join(profile, "tmp"), { recursive: true, mode: 0o700 });
   const port = await availablePort();
   const password = randomBytes(32).toString("base64url");
   const log = join(profile, `server-${port}.log`);
   const handle = await open(log, "wx", 0o600);
   const env = {
     ...commandEnvironment(),
+    HOME: join(profile, "home"),
+    USERPROFILE: join(profile, "home"),
+    TMPDIR: join(profile, "tmp"),
+    TMP: join(profile, "tmp"),
+    TEMP: join(profile, "tmp"),
     XDG_CONFIG_HOME: join(profile, "config"),
     XDG_DATA_HOME: join(profile, "data"),
     XDG_STATE_HOME: join(profile, "state"),
@@ -89,8 +104,10 @@ export async function startOpenCode(options: {
       const info = await client.server.info({ signal: AbortSignal.timeout(1_000) }).catch(() => undefined);
       if (info) {
         if (info.pid !== child.pid) throw new Error("Unexpected OpenCode process owns the benchmark port");
-        if (info.version !== "2.2.6") throw new Error(`OpenCode 2.2.6 is required. Found ${info.version}`);
-        return { client, close };
+        if (!isSupportedOpenCodeVersion(info.version)) {
+          throw new Error(`OpenCode ${openCodeVersions.join(" or ")} is required. Found ${info.version}`);
+        }
+        return { client, close, version: info.version };
       }
       await delay(150, undefined, { signal });
     }

@@ -68,6 +68,18 @@ type Pending = {
 const sameModel = (left: Model | undefined, right: Model) =>
   left?.providerID === right.providerID && left.id === right.id && left.variant === right.variant
 
+async function commitPlanSafely(store: RecoveryStore, planID: string, references: readonly string[]) {
+  // 兼容仅测试读取/保存接口的替身；正式存储始终实现提交校验。
+  if (typeof store.commitPlan !== "function") return true
+  try { return await store.commitPlan(planID, references) } catch { return false }
+}
+
+async function releasePlanQuietly(store: RecoveryStore, planID: string) {
+  try {
+    if (typeof store.releasePlan === "function") await store.releasePlan(planID)
+  } catch { /* 残留待提交记录由存储租约在后续清理 */ }
+}
+
 function recoverRounds(value: unknown, sessionID: string, visible: ReturnType<typeof visibleTargets>): Candidate[][] {
   if (!Array.isArray(value)) return []
   return (value as Evidence[][]).filter(Array.isArray).map((round) => round.flatMap((entry) => {
@@ -112,6 +124,7 @@ export function replacementHooks(ctx: Context, config: Config, store: RecoverySt
     const skip = (reason: string, counts?: Record<string, number>) => metrics.report(sessionID, {
       event: "planning", reason, counts, durationMs: performance.now() - started,
     })
+    let unqueuedPlanID: string | undefined
     try {
       const history = await ctx.session.context({ sessionID })
       const turn = history.findLast((entry) => entry.type === "assistant" || entry.type === "idle")
@@ -199,7 +212,9 @@ export function replacementHooks(ctx: Context, config: Config, store: RecoverySt
         identity: cut.identity, reference: cut.reference, sourceHash: cut.sourceHash,
         checkpoint: cut.replacement, original: cut.sourceText,
       }))
-      if (!await store.preserveBatch(archives)) return skip("archive-unavailable", counts)
+      const planId = `msg_${randomUUID().replaceAll("-", "")}`
+      if (!await store.preserveBatch(archives, planId)) return skip("archive-unavailable", counts)
+      unqueuedPlanID = planId
       const references = archives.map(archive => archive.reference)
       const positions = spans.length ? spans.flatMap(span => [span.start, span.lastChanged]) : cuts
         .map((cut) => visible.get(pairKey(cut.identity.messageID, cut.identity.callID))!.index)
@@ -228,7 +243,7 @@ export function replacementHooks(ctx: Context, config: Config, store: RecoverySt
         const exit = visible.get(pairKey(cut.identity.messageID, cut.identity.callID))?.exit
         return exit === undefined ? [] : [[cut.reference, exit]]
       }))
-      const plan: Pending = { ...(Object.keys(shellExits).length && { shellExits }), id: `msg_${randomUUID().replaceAll("-", "")}`, model: request.model, turn: turn.id,
+      const plan: Pending = { ...(Object.keys(shellExits).length && { shellExits }), id: planId, model: request.model, turn: turn.id,
         prefixHash: hashText(JSON.stringify(request.messages.slice(0, Math.min(...positions)))),
         primaryOverheadTokens: total - suffix[0]!,
         references, rounds: tail, prose: keptProse, saved, suffix: rebuilt, strategy: useSpans ? "spans" : "individual",
@@ -236,8 +251,12 @@ export function replacementHooks(ctx: Context, config: Config, store: RecoverySt
       await ctx.storage.set(pendingKey(sessionID), JSON.parse(JSON.stringify(plan)))
       pending.set(sessionID, plan)
       if (pending.size > 64) pending.delete(pending.keys().next().value!)
+      // 排队可能已入队：失败时保留已存计划让迟到事件按 noop 全量回放，同时释放归档容量。
       await ctx.session.compact({ sessionID, id: plan.id, delivery: "queue" })
+      unqueuedPlanID = undefined
     } catch {
+      // 状态写失败、构造异常或排队失败时，本次独占归档都不能永久保持活跃。
+      if (unqueuedPlanID) await releasePlanQuietly(store, unqueuedPlanID)
       metrics.report(sessionID, { event: "fallback", operation: "replacement-admission" })
     }
   }
@@ -259,11 +278,13 @@ export function replacementHooks(ctx: Context, config: Config, store: RecoverySt
   const compaction = async (event: SessionCompaction) => {
     const { sessionID } = event
     const started = performance.now()
+    let ownedPlan: Pending | undefined
     try {
       if (config.dryRun || event.result) return
       const ownership = await compactionOwnership(sessionID)
       if (!ownership) return
       const { plan, history } = ownership
+      ownedPlan = plan
       pending.delete(sessionID)
       // Once we own the request, a changed window or unavailable archive leaves a
       // full replayable window and still suppresses the provider summary call.
@@ -271,7 +292,10 @@ export function replacementHooks(ctx: Context, config: Config, store: RecoverySt
       const full = event.messages.slice()
       event.result = { summary: "Live Compact preserved the full context.", native: { messages: full },
         metadata: { keepID: null, liveCompact: "replacement-noop", liveCompactInputID: plan.id } }
-      const preserve = (operation: string) => metrics.report(sessionID, { event: "fallback", operation })
+      const preserve = async (operation: string) => {
+        await releasePlanQuietly(store, plan.id)
+        metrics.report(sessionID, { event: "fallback", operation })
+      }
       const turn = history.findLast((entry) => entry.type === "assistant")
       if (turn?.id !== plan.turn || !sameModel(plan.model, event.model) || event.messages.some((message) => message.role === "system")) return preserve("replacement-context-changed")
       const replacements = new Map<number, { partIndex: number; checkpoint: string }>()
@@ -316,6 +340,8 @@ export function replacementHooks(ctx: Context, config: Config, store: RecoverySt
           if (JSON.stringify(messages[i]) !== JSON.stringify(original)) return preserve("replacement-active-tool")
         }
       }
+      // 事务内校验全部期望引用的存在、活跃与归属；不属于当前计划或已提交时全量回放。
+      if (!await commitPlanSafely(store, plan.id, plan.references)) return preserve("replacement-window")
       const receipt = cutReceipt(full, messages, plan.primaryOverheadTokens)
       event.result = { summary: spanMessages ? "Live Compact shortened a completed span." : "Live Compact shortened completed tool results.", native: { messages },
         metadata: { keepID: null, liveCompact: marker, ...(receipt && { liveCompactReceipt: receipt }), liveCompactRounds: plan.rounds, liveCompactProse: plan.prose, liveCompactInputID: plan.id } }
@@ -324,6 +350,7 @@ export function replacementHooks(ctx: Context, config: Config, store: RecoverySt
         applicationMs: performance.now() - started, estimatedSavedTokens: plan.saved,
         estimatedCacheSuffixTokens: plan.suffix, dryRun: false })
     } catch {
+      if (ownedPlan) await releasePlanQuietly(store, ownedPlan.id)
       metrics.report(sessionID, { event: "fallback", operation: "replacement-window" })
     }
   }

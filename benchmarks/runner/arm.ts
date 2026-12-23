@@ -312,7 +312,7 @@ export async function runArm(options: ArmOptions) {
     : grade(suite as ExistingSuite, freshCandidate, baseline);
   await writeFile(join(directory, "grade.tap"), gradeLog, { mode: 0o600 });
   const armResult = {
-    suite, arm, sessionID, modelConfiguration, stagesCompleted: completed.length, stagesExpected: options.prompts.length, wallSeconds,
+    suite, arm, opencodeVersion: host.version, sessionID, modelConfiguration, stagesCompleted: completed.length, stagesExpected: options.prompts.length, wallSeconds,
     error, retentionCorrect, grade: gradingResult,
     ...(stagedGrading ? { attemptPolicy: { maxAttempts: options.maxAttempts ?? 3 }, attempts: exerciseAttempts } : {}),
     ...(suite === "webbench" ? { testCases: finalTestCases ?? null } : {}),
