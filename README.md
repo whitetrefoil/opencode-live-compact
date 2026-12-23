@@ -29,7 +29,7 @@ Diagnostic cards keep Node TAP test counts and complete failure blocks. For plai
 ```mermaid
 flowchart LR
     A[Successful turn ends] --> B[Check context and eligible history]
-    B --> C[Save exact originals locally]
+    B --> C[Save canonical originals locally]
     C --> D[Shorten selected text]
     D --> E[OpenCode saves the smaller window]
     E --> A
@@ -41,8 +41,8 @@ flowchart LR
 
 1. **Check completed work.** Once context reaches 20,000 tokens, inspect older completed history. Active work and the latest three tool rounds stay intact.
 2. **Choose small cuts.** Combine eligible adjacent results into a completed span, or shorten an individual result. The current minimum is 1,000 source tokens; each replacement must reduce both estimated tokens and serialized size.
-3. **Back up before changing anything.** Store exact originals in private session directories. If preservation fails, keep the original context.
-4. **Save a stable replacement.** Preserve reasoning, tool calls, call/result pairs, message order, and the prefix before the cut. The canonical prefix hash ignores only request-level temporary `user` messages without a persistent `id` (such as host-injected memory context, which is not part of the authoritative compacted history); a change to any persisted `user` message, any other message, or the ordering still fails replay verification and keeps the full context. OpenCode persists and reuses the smaller window.
+3. **Back up before changing anything.** Store the exact span originals — the persistent messages' host semantic fields, excluding request-level injections and hook-added fields — in private session directories. If preservation fails, keep the original context.
+4. **Save a stable replacement.** Preserve reasoning, tool calls, call/result pairs, message order, and the prefix before the cut. The canonical prefix hash ignores request-level temporary `user` messages without a persistent `id` and compares only host semantic fields (ignoring `sessionID`/`agent`/`cache` and similar fields other plugins add during the `context` stage); a change to a persisted `user` message, any other message's content or ID, `providerMetadata`, or the ordering in the prefix before the cut or in the selected span still fails replay verification and keeps the full context. OpenCode persists and reuses the smaller window.
 5. **Recall details when needed.** Checkpoints include a reference for `live_compact_recall`. Recall returns exact archived text without a summarization call. An optional case-sensitive literal `query` searches within that one reference from `offset` and returns the first match with a bounded context page. `live_compact_find` locates references in this session by exactly one of a literal `query` or an exact tool `callID`, returning only reference/offset locations (paged and budget-bounded) for use with recall — never archived text itself.
 
 **Optional ingress (off by default).** With `ingress: true`, large eligible `read`/`glob`/`grep`/`shell` text results are backed up and shortened via `execute.after` before they enter the session, once they reach `ingressMinimumTokens` (default 8,000 estimated tokens). Only the model-visible `content` changes — structured `output`, `metadata`, shell exit notices, and the original call ID stay unchanged, and any backup or validation failure keeps the original result. This is not redaction: excerpts and the archived original can still contain the source text, and the unchanged `output` field itself may also still contain the original (what is shortened is the model-visible `content`).

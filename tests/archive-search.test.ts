@@ -5,8 +5,12 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { test, type TestContext } from "node:test";
+import type { SessionContext } from "@opencode/plugin/promise/session";
 import { spanMarker } from "../src/engine/checkpoint.ts";
-import { hashText, recoveryReference } from "../src/recovery/integrity.ts";
+import type { Candidate } from "../src/engine/planner.ts";
+import { applySpans, planSpans } from "../src/engine/span.ts";
+import { estimateTokens, suffixSizes } from "../src/hooks/context.ts";
+import { canonicalPrefixHash, hashText, recoveryReference } from "../src/recovery/integrity.ts";
 import { restore } from "../src/recovery/restore.ts";
 import { defaultFindMatches, findArchives, maxFindScanRecords, maxFindScanBytes } from "../src/recovery/search.ts";
 import { RecoveryStore, type PreserveInput, type RecoveryStoreOptions } from "../src/recovery/store.ts";
@@ -562,4 +566,74 @@ test("sessionUsage 只统计有效待提交租约，且不清理或搜索过期 
   assert.ok(committed.status === "ok" && committed.matches.length === 1);
   const stillExpired = await findArchives(reader, "session-a", { query: "EXPIRED_PENDING_SECRET" });
   assert.ok(stillExpired.status === "ok" && stillExpired.matches.length === 0);
+});
+
+test("跨视图 span 归档经 find 定位后 recall 回读含 Unicode 与引号原文", async t => {
+  const { create } = await fixture(t);
+  const store = create();
+  const searchSession = "session-a";
+  type Message = SessionContext["messages"][number];
+  const makeText = (path: string, withNeedle: boolean) => [
+    `Read file ${path}, lines 1-24`,
+    ...Array.from({ length: 24 }, (_, index) => index === 2 && withNeedle
+      ? `3: ${"x".repeat(160)}🙂"中文目标"`
+      : `${index + 1}: const record = "${"x".repeat(160)}";`),
+  ].join("\n");
+  const texts = [makeText("src/search-a.ts", true), makeText("src/search-b.ts", false)];
+  const sourceMessages: Message[] = [
+    { role: "user", id: "msg_search_user", content: [{ type: "text", text: "Keep this requirement." }] },
+  ];
+  const sourceAvailable: (Candidate & { index: number })[] = [];
+  texts.forEach((text, round) => {
+    const callID = `call_search_${round}`, messageID = `msg_search_${round}`, path = `src/search-${"ab"[round]}.ts`;
+    sourceMessages.push({ role: "assistant", id: messageID,
+      content: [{ type: "tool-call", id: callID, name: "read", input: { path } }] });
+    const resultIndex = sourceMessages.length;
+    sourceMessages.push({ role: "tool", content: [{ type: "tool-result", id: callID, name: "read",
+      result: { type: "text", value: text } }] });
+    sourceAvailable.push({ index: resultIndex, identity: { sessionID: searchSession, messageID, callID, partID: callID, tool: "read" },
+      tool: { type: "tool", id: callID, name: "read", time: { created: 1, completed: 2 },
+        state: { status: "completed", input: { path }, metadata: { truncated: false },
+          content: [{ type: "text", text }] } } });
+  });
+  sourceMessages.push({ role: "user", id: "msg_search_tail", content: [{ type: "text", text: "Tail." }] });
+  const memory: Message = { role: "user", content: [{ type: "text", text: "<memory_context>inside</memory_context>" }] };
+  const decorate = (message: Message): Message => ({
+    ...message,
+    sessionID: searchSession,
+    ...(message.role === "user" ? { agent: "build" } : {}),
+    content: message.content.map((part, index) => index === 0
+      ? { ...part, cache: { type: "ephemeral" }, foo: 1 } : part),
+  }) as unknown as Message;
+  const requestMessages: Message[] = [];
+  const rawIndexOf = new Map<number, number>();
+  sourceMessages.forEach((message, index) => {
+    if (index === 2) requestMessages.push(memory);
+    rawIndexOf.set(index, requestMessages.length);
+    requestMessages.push(decorate(message));
+  });
+  const available = sourceAvailable.map(candidate => ({ ...candidate, index: rawIndexOf.get(candidate.index)! }));
+  const spans = planSpans(searchSession, requestMessages, available,
+    suffixSizes({ messages: requestMessages } as SessionContext),
+    { minimumSourceTokens: 1_000, maxCutsPerCycle: 3, estimateTokens });
+  assert.equal(spans.length, 1, "跨视图规划应生成单个 span");
+  const applied = applySpans(sourceMessages, spans.map(span => ({ ...span, version: 1, active: true })),
+    canonicalPrefixHash(requestMessages, spans[0]!.start));
+  assert.ok(applied, "干净持久视图应能回放跨视图 span");
+  assert.ok(JSON.stringify(applied).includes(spanMarker));
+  for (const span of spans) assert.equal(await store.preserve(span), true);
+  const needle = `🙂"中文目标"\n4: const record`;
+  const found = await findArchives(store, searchSession, { query: needle });
+  assert.equal(found.status, "ok");
+  if (found.status !== "ok") return;
+  assert.equal(found.matches.length, 1);
+  assert.equal(found.matches[0]?.reference, spans[0]!.reference);
+  assert.equal(found.incomplete, false);
+  assert.ok(!JSON.stringify(found).includes("中文目标"), "定位结果不包含原文");
+  const recalled = await restore(store, searchSession, found.matches[0]!.reference, found.matches[0]!.offset, 200);
+  assert.equal(recalled.status, "ok");
+  if (recalled.status !== "ok") return;
+  assert.ok(recalled.text.startsWith("🙂"), "偏移应指向目标文本起点");
+  assert.ok(recalled.text.includes("中文目标"), "回读应包含中文目标原文");
+  assert.ok(recalled.text.includes("4: const record"), "回读应跨越换行保留后续行");
 });

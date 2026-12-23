@@ -1,5 +1,5 @@
 import type { SessionContext } from "@opencode/plugin/promise/session"
-import { canonicalPrefixHash, hashText, recoveryReference } from "../recovery/integrity.ts"
+import { canonicalHistoryView, canonicalPrefixHash, hashText, recoveryReference } from "../recovery/integrity.ts"
 import { tokensAfterPart } from "../hooks/context.ts"
 import type { PreserveInput, RecoveryRecord } from "../recovery/store.ts"
 import type { EligibleResult } from "./eligibility.ts"
@@ -138,14 +138,26 @@ export function planSpans(sessionID: string, messages: readonly Message[], avail
   suffix: readonly number[], options: PlannerOptions): Span[] {
   const limit = options.maxCutsPerCycle
   if (!Number.isSafeInteger(limit) || limit < 1) return []
+  // 规划在规范化持久视图上进行：剔除无持久 id 的注入 user 消息，并按宿主语义投影，
+  // 使 context 视图算出的归档原文能与 compaction 视图逐字比对。`suffix` 参数仅为签名
+  // 兼容保留（调用方按原始 messages 计算）；内部改用同一估算口径在规范化视图上重算，
+  // 避免坐标漂移。
+  const { canonical, canonicalToRaw, rawToCanonical } = canonicalHistoryView(messages)
+  const canonicalSuffix = new Array<number>(canonical.length + 1).fill(0)
+  for (let index = canonical.length - 1; index >= 0; index--) {
+    canonicalSuffix[index] = canonicalSuffix[index + 1]! + 4 + tokensAfterPart(canonical[index]!, -1, options.estimateTokens)
+  }
+  void suffix
   const candidates = new Map<string, IndexedCandidate | undefined>()
   const key = (index: number, callID: string) => JSON.stringify([index, callID])
   for (const candidate of available) {
-    const id = key(candidate.index, candidate.identity.callID)
+    const canonicalIndex = rawToCanonical[candidate.index]
+    if (canonicalIndex === undefined) continue
+    const id = key(canonicalIndex, candidate.identity.callID)
     candidates.set(id, candidates.has(id) ? undefined : candidate)
   }
   const placeholderReference = "lc1_" + "0".repeat(32)
-  const groups = units(messages, new Set(available.map(candidate => candidate.identity.messageID))).flatMap(group => {
+  const groups = units(canonical, new Set(available.map(candidate => candidate.identity.messageID))).flatMap(group => {
     // 混合片段只要含受保护或不应归档的并行结果，就默认不生成整段归档；旧记录回放不受此限制。
     if (!group.archivable) return []
     let matched = 0
@@ -185,7 +197,7 @@ export function planSpans(sessionID: string, messages: readonly Message[], avail
     let characters = 0, sourceTokens = 0, saved = 0, entries = 0
     for (let last = first; last < groups.length; last++) {
       const tail = groups[last]!
-      const originalTokens = suffix[group.start]! - suffix[tail.end]!
+      const originalTokens = canonicalSuffix[group.start]! - canonicalSuffix[tail.end]!
       if ((last > first && groups[last - 1]!.end !== tail.start) ||
           !Number.isFinite(originalTokens) || originalTokens > maximumSpanTokens) break
       for (const entry of tail.entries) {
@@ -203,7 +215,7 @@ export function planSpans(sessionID: string, messages: readonly Message[], avail
       // before the first edited text. Only the content from that text onward
       // loses its old prefix; later edits shorten this same suffix once.
       const firstEntry = group.entries[0]!, target = firstEntry.target
-      const rebuilt = suffix[target.index + 1]! + tokensAfterPart(messages[target.index]!, target.partIndex, options.estimateTokens) +
+      const rebuilt = canonicalSuffix[target.index + 1]! + tokensAfterPart(canonical[target.index]!, target.partIndex, options.estimateTokens) +
         firstEntry.sourceTokens - saved
       if (!Number.isFinite(sourceTokens) || sourceTokens < options.minimumSourceTokens ||
           !Number.isFinite(saved) || saved <= 0 || !Number.isFinite(rebuilt) || rebuilt < 0) continue
@@ -227,16 +239,19 @@ export function planSpans(sessionID: string, messages: readonly Message[], avail
   const selected: Span[] = []
   for (let selection = best; selection; selection = selection.next) {
     const interval = selection.interval
-    const original = JSON.stringify(messages.slice(interval.start, interval.end))
-    const identity = { sessionID, messageID: messages[interval.start]!.id!, partID: preserveVersion, callID: "span", tool: "completed_span" }
+    const original = JSON.stringify(canonical.slice(interval.start, interval.end))
+    const identity = { sessionID, messageID: canonical[interval.start]!.id!, partID: preserveVersion, callID: "span", tool: "completed_span" }
     const sourceHash = hashText(original)
     const reference = recoveryReference(identity, sourceHash)
     const entries = groups.slice(interval.first, interval.after).flatMap(group => group.entries)
     const replacements = entries.map(({ target, entry }) => ({ messageOffset: target.index - interval.start,
       partIndex: target.partIndex, text: checkpointHeading(reference) + "\n" + entry }))
     const checkpoint = JSON.stringify({ version: 1, replacements } satisfies Recipe)
-    selected.push({ identity, sourceHash, reference, original, checkpoint, start: interval.start, end: interval.end,
-      lastChanged: entries.at(-1)!.target.index, saved: interval.saved, suffix: interval.suffix })
+    // 对外坐标映射回传入 messages 的原始下标：end 是原始独占右边界，即使区间内部
+    // 夹着被过滤的注入消息，也只覆盖到最后一个规范化元素对应的原始位置。
+    selected.push({ identity, sourceHash, reference, original, checkpoint, start: canonicalToRaw[interval.start]!,
+      end: canonicalToRaw[interval.end - 1]! + 1, lastChanged: canonicalToRaw[entries.at(-1)!.target.index]!,
+      saved: interval.saved, suffix: interval.suffix })
   }
   let savedAfter = 0
   return selected.toReversed().map(span => {
@@ -273,8 +288,9 @@ function parseRecipe(text: string): Recipe | undefined {
   return value as Recipe
 }
 
-function preservedMessages(messages: readonly Message[], record: RecoveryRecord, start: number, end: number,
-  blocks: ReadonlyMap<number, Unit>): Message[] | undefined {
+/** 校验 recipe 并返回 slice 内相对下标（messageOffset）-> part 下标 -> 替换文本的编辑映射。 */
+function recipeEdits(record: RecoveryRecord, start: number, end: number,
+  blocks: ReadonlyMap<number, Unit>): Map<number, Map<number, string>> | undefined {
   const recipe = parseRecipe(record.checkpoint)
   if (!recipe || record.identity.callID !== "span") return
   const targets = new Map<string, Target>()
@@ -294,12 +310,18 @@ function preservedMessages(messages: readonly Message[], record: RecoveryRecord,
     previousPart = entry.partIndex
     const target = targets.get(JSON.stringify([entry.messageOffset, entry.partIndex]))
     if (!target || !smallerText(target.text, entry.text)) return
-    let parts = edits.get(target.index)
-    if (!parts) edits.set(target.index, parts = new Map())
+    let parts = edits.get(target.index - start)
+    if (!parts) edits.set(target.index - start, parts = new Map())
     parts.set(target.partIndex, entry.text)
   }
-  return messages.slice(start, end).map((message, offset) => {
-    const editsForMessage = edits.get(start + offset)
+  return edits
+}
+
+/** 把相对下标编辑映射应用到一段消息上：未改消息保持原引用，改动只替换目标 part 文本。 */
+function applyMessageEdits(slice: readonly Message[],
+  edits: ReadonlyMap<number, ReadonlyMap<number, string>>): Message[] {
+  return slice.map((message, offset) => {
+    const editsForMessage = edits.get(offset)
     if (!editsForMessage) return message
     if (message.role === "assistant") return { ...message, content: message.content.map((part, index) => {
       const text = editsForMessage.get(index)
@@ -313,57 +335,100 @@ function preservedMessages(messages: readonly Message[], record: RecoveryRecord,
   })
 }
 
+/** 旧版前缀哈希：只过滤无持久 id 的 user，其余原始消息逐字参与哈希。 */
+function legacyPrefixHash(messages: readonly Message[], end: number): string {
+  return hashText(JSON.stringify(messages.slice(0, end).filter(message => message.role !== "user" || Boolean(message.id))))
+}
+
 export function applySpans(messages: readonly Message[], records: readonly RecoveryRecord[], prefixHash: string): Message[] | undefined {
   if (!records.length) return
-  const positions = new Map<string, number>()
-  for (const [index, message] of messages.entries()) {
-    if (message.id) positions.set(message.id, positions.has(message.id) ? -1 : index)
+  // 同时支持新规范化格式与旧原始切片格式两种 `original`；返回结果始终基于原始 messages
+  // 拼接：未改消息保持原对象，改动消息用 `{ ...rawMessage, content }` 只换目标 part 文本。
+  const { canonical, canonicalToRaw, rawToCanonical } = canonicalHistoryView(messages)
+  const canonicalPositions = new Map<string, number>()
+  for (const [index, message] of canonical.entries()) {
+    if (message.id) canonicalPositions.set(message.id, canonicalPositions.has(message.id) ? -1 : index)
   }
-  const verified: { record: RecoveryRecord; start: number; end: number }[] = []
+  const rawPositions = new Map<string, number>()
+  for (const [index, message] of messages.entries()) {
+    if (message.id) rawPositions.set(message.id, rawPositions.has(message.id) ? -1 : index)
+  }
+  type Verified = { record: RecoveryRecord; mode: "canonical" | "legacy"; start: number; end: number;
+    canonicalStart: number; rawStart: number; rawEnd: number }
+  const verified: Verified[] = []
   const selectedMessageIDs = new Set<string>()
   for (const record of records) {
     if (!record.active || record.identity.tool !== "completed_span" ||
         record.identity.sessionID !== records[0]!.identity.sessionID ||
         hashText(record.original) !== record.sourceHash ||
         recoveryReference(record.identity, record.sourceHash) !== record.reference) return
-    const start = positions.get(record.identity.messageID)
-    if (start === undefined || start < 0) return
     let archived: unknown
     try { archived = JSON.parse(record.original) } catch { return }
     if (!Array.isArray(archived) || !archived.length) return
-    const end = start + archived.length
-    if (JSON.stringify(messages.slice(start, end)) !== record.original) return
-    verified.push({ record, start, end })
+    const length = archived.length
+    const canonicalStart = canonicalPositions.get(record.identity.messageID)
+    const rawStartByID = rawPositions.get(record.identity.messageID)
+    let verifiedRecord: Verified | undefined
+    if (canonicalStart !== undefined && canonicalStart >= 0 &&
+        JSON.stringify(canonical.slice(canonicalStart, canonicalStart + length)) === record.original) {
+      const rawStart = canonicalToRaw[canonicalStart]!, rawEnd = canonicalToRaw[canonicalStart + length - 1]! + 1
+      // 原始区间内部夹了非持久注入消息时无法逐条对应，安全回退（真实 compaction 视图不应出现）。
+      if (rawEnd - rawStart !== length) return
+      verifiedRecord = { record, mode: "canonical", start: canonicalStart, end: canonicalStart + length,
+        canonicalStart, rawStart, rawEnd }
+    } else if (rawStartByID !== undefined && rawStartByID >= 0 && rawStartByID + length <= messages.length &&
+        JSON.stringify(messages.slice(rawStartByID, rawStartByID + length)) === record.original) {
+      // 旧格式：对原始消息切片逐字比对，比新投影比对更严格，不放宽安全边界。
+      const canonicalStartOfRaw = rawToCanonical[rawStartByID]
+      verifiedRecord = { record, mode: "legacy", start: rawStartByID, end: rawStartByID + length,
+        canonicalStart: canonicalStartOfRaw ?? -1, rawStart: rawStartByID, rawEnd: rawStartByID + length }
+    }
+    if (!verifiedRecord) return
+    verified.push(verifiedRecord)
     if (record.identity.partID === preserveVersion) {
-      for (let index = start; index < end; index++) {
+      for (let index = verifiedRecord.rawStart; index < verifiedRecord.rawEnd; index++) {
         const message = messages[index]!
         if (message.role === "assistant" && message.id) selectedMessageIDs.add(message.id)
       }
     }
   }
-  const blocks = new Map(units(messages, selectedMessageIDs).map(block => [block.start, block]))
-  const selected: { start: number; end: number; replacement: Message[] }[] = []
-  for (const { record, start, end } of verified) {
+  // blocks 坐标空间须与各 record 的模式一致：规范化模式用 canonical 的 units，
+  // 旧格式用原始 messages 的 units；收集到的 assistant id 集合两种模式相同。
+  const canonicalBlocks = verified.some(item => item.mode === "canonical")
+    ? new Map(units(canonical, selectedMessageIDs).map(block => [block.start, block])) : undefined
+  const legacyBlocks = verified.some(item => item.mode === "legacy")
+    ? new Map(units(messages, selectedMessageIDs).map(block => [block.start, block])) : undefined
+  const selected: { rawStart: number; rawEnd: number; canonicalStart: number; replacement: Message[] }[] = []
+  for (const { record, mode, start, end, canonicalStart, rawStart, rawEnd } of verified) {
     let replacement: Message[] | undefined
     if (record.identity.partID === preserveVersion) {
-      replacement = preservedMessages(messages, record, start, end, blocks)
+      const blocks = mode === "canonical" ? canonicalBlocks : legacyBlocks
+      if (!blocks) return
+      const edits = recipeEdits(record, start, end, blocks)
+      if (!edits) return
+      // 两种模式的切片长度都是 archived.length，recipe messageOffset 与之逐条对应；
+      // 对原始切片应用编辑可保留原始消息字段（如 providerMetadata、cache）。
+      replacement = applyMessageEdits(messages.slice(rawStart, rawEnd), edits)
     } else if (record.identity.partID === "span" && record.identity.callID === "span" &&
         record.checkpoint.startsWith(spanMarker) && record.checkpoint.includes(record.reference)) {
       // Durable archives from the former single-card format remain replayable.
       replacement = [{ role: "assistant", id: record.identity.messageID, content: [{ type: "text", text: record.checkpoint }] }]
     }
     if (!replacement || Buffer.byteLength(JSON.stringify(replacement)) >= Buffer.byteLength(record.original)) return
-    selected.push({ start, end, replacement })
+    selected.push({ rawStart, rawEnd, canonicalStart, replacement })
   }
-  selected.sort((left, right) => left.start - right.start)
-  if (canonicalPrefixHash(messages, selected[0]!.start) !== prefixHash) return
+  selected.sort((left, right) => left.rawStart - right.rawStart)
+  // 前缀同时接受新投影哈希与旧逐字哈希：后者只允许原始前缀完全未变的旧计划，
+  // 不会放过任何被篡改的持久前缀。
+  if (canonicalPrefixHash(canonical, selected[0]!.canonicalStart) !== prefixHash &&
+      legacyPrefixHash(messages, selected[0]!.rawStart) !== prefixHash) return
   const result: Message[] = []
   let cursor = 0
   for (const span of selected) {
-    if (span.start < cursor) return
-    for (; cursor < span.start; cursor++) result.push(messages[cursor]!)
+    if (span.rawStart < cursor) return
+    for (; cursor < span.rawStart; cursor++) result.push(messages[cursor]!)
     result.push(...span.replacement)
-    cursor = span.end
+    cursor = span.rawEnd
   }
   for (; cursor < messages.length; cursor++) result.push(messages[cursor]!)
   return result

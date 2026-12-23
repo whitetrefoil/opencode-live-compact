@@ -458,7 +458,7 @@ async function floorFixture(t: TestContext, spec: {
     sessionID, agent: "build" as SessionContext["agent"], model, system: [], tools: {}, options: {}, messages,
   }
   return {
-    hooks, store, request, messages, queued, measurements,
+    hooks, store, request, messages, storage, queued, measurements,
     history: () => history,
     appendHistory: (...entries: unknown[]) => { history = [...history, ...entries] as unknown as History },
   }
@@ -656,4 +656,170 @@ test("L1 入站检查点不被跨片段合并：两侧短结果不能组成整�
     assert.equal(decision.counts?.eligible, 2, `${kind}: L1 前后的既有结果都应进入候选`)
     assert.equal((await f.store.list(sessionID)).length, 0, kind)
   })
+})
+
+function crossPluginRequestMessages(messages: SessionContext["messages"]): SessionContext["messages"] {
+  const memory = (text: string): SessionContext["messages"][number] => ({
+    role: "user", content: [{ type: "text", text }],
+  })
+  const decorated = messages.map(message => ({
+    ...message,
+    sessionID,
+    ...(message.role === "user" ? { agent: "build" } : {}),
+    content: message.content.map((part, index) => index === 0
+      ? { ...part, cache: { type: "ephemeral" }, foo: 1 } : part),
+  })) as unknown as SessionContext["messages"]
+  // floorFixture 布局为 [user, assistant1, tool1, assistant2, tool2, ...]：
+  // 在前缀与第一组 assistant/tool 之间各插入一条无 id 注入消息。
+  return [memory("<memory_context>before-prefix</memory_context>"), decorated[0]!, decorated[1]!,
+    memory("<memory_context>inside-span</memory_context>"), ...decorated.slice(2)]
+}
+
+test("context 视图带插件附加字段且片段内插入注入消息时个体替换仍可应用", async (t) => {
+  const oldText = readText("src/old.ts", 180, 120)
+  const f = await floorFixture(t, {
+    compactSpans: false, protectedToolRounds: 1, maxCutsPerCycle: 1,
+    rounds: [
+      { id: "call_old", text: oldText, path: "src/old.ts" },
+      { id: "call_recent", text: "recent result", path: "src/recent.ts" },
+    ],
+  })
+  f.request.messages = crossPluginRequestMessages(f.messages)
+  f.hooks.context(f.request)
+  await f.hooks.idle({ sessionID, background: [] })
+  assert.equal(f.queued.length, 1)
+  const decision = f.measurements.findLast(value => value.event === "planning")
+  assert.ok(decision?.event === "planning")
+  assert.equal(decision.strategy, "individual")
+  const queuedUsage = await f.store.sessionUsage(sessionID)
+  assert.equal(queuedUsage.records, 1)
+  assert.equal(queuedUsage.pending, 1, "排队后归档应恰有一份待提交记录")
+  f.appendHistory({ id: f.queued[0]!, type: "compaction", status: "running" })
+  const event = { ...f.request, messages: f.messages } as SessionCompaction
+  await f.hooks.compaction(event)
+  assert.equal(event.result?.metadata?.liveCompact, "replacement-v1")
+  assert.match(event.result?.summary ?? "", /^Live Compact shortened/)
+  assert.ok(f.measurements.some(value => value.event === "replacement" && value.strategy === "individual" && value.dryRun === false))
+  const listed = await f.store.list(sessionID)
+  assert.equal(listed.length, 1, "应恰好产生一份归档")
+  assert.ok(listed.every(record => record.active), "归档应提交为活跃状态")
+  const usage = await f.store.sessionUsage(sessionID)
+  assert.equal(usage.records, 1)
+  assert.equal(usage.pending, 0, "成功应用后不应再有待提交归档")
+  assert.equal(usage.active, 1)
+  const output = event.result!.native!.messages as SessionContext["messages"]
+  assert.equal(output[0], f.messages[0], "未改消息应保留原始对象")
+  assert.ok(!JSON.stringify(output).includes("<memory_context>"), "注入记忆不应进入替换结果")
+  assert.ok(!JSON.stringify(output).includes("\"sessionID\""), "插件附加字段不应进入替换结果")
+  const oldAfter = toolResultText(output, "call_old")
+  assert.ok(oldAfter && oldAfter.includes("[Live Compact omitted "))
+  assert.equal(toolResultText(output, "call_recent"), "recent result")
+})
+
+test("context 视图带插件附加字段且片段内插入注入消息时 span 替换仍可应用", async (t) => {
+  const first = readText("src/span-a.ts", 180, 120)
+  const second = readText("src/span-b.ts", 180, 120)
+  const f = await floorFixture(t, {
+    compactSpans: true, protectedToolRounds: 0, maxCutsPerCycle: 1,
+    rounds: [
+      { id: "call_span_a", text: first, path: "src/span-a.ts" },
+      { id: "call_span_b", text: second, path: "src/span-b.ts" },
+    ],
+  })
+  f.request.messages = crossPluginRequestMessages(f.messages)
+  f.hooks.context(f.request)
+  await f.hooks.idle({ sessionID, background: [] })
+  assert.equal(f.queued.length, 1)
+  const decision = f.measurements.findLast(value => value.event === "planning")
+  assert.ok(decision?.event === "planning")
+  assert.equal(decision.strategy, "spans")
+  const queuedUsage = await f.store.sessionUsage(sessionID)
+  assert.equal(queuedUsage.records, 1)
+  assert.equal(queuedUsage.pending, 1, "排队后归档应恰有一份待提交记录")
+  f.appendHistory({ id: f.queued[0]!, type: "compaction", status: "running" })
+  const event = { ...f.request, messages: f.messages } as SessionCompaction
+  await f.hooks.compaction(event)
+  assert.equal(event.result?.metadata?.liveCompact, "replacement-v1")
+  assert.match(event.result?.summary ?? "", /^Live Compact shortened/)
+  assert.ok(f.measurements.some(value => value.event === "replacement" && value.strategy === "spans" && value.dryRun === false))
+  assert.ok(!f.measurements.some(value => value.event === "fallback"))
+  const listed = await f.store.list(sessionID)
+  assert.equal(listed.length, 1, "应恰好产生一份归档")
+  assert.ok(listed.every(record => record.active), "归档应提交为活跃状态")
+  const usage = await f.store.sessionUsage(sessionID)
+  assert.equal(usage.records, 1)
+  assert.equal(usage.pending, 0, "成功应用后不应再有待提交归档")
+  assert.equal(usage.active, 1)
+  const output = event.result!.native!.messages as SessionContext["messages"]
+  assert.equal(output[0], f.messages[0], "未改消息应保留原始对象")
+  assert.equal(output[1], f.messages[1], "assistant 调用应保持原引用")
+  assert.equal(output[3], f.messages[3], "assistant 调用应保持原引用")
+  assert.ok(JSON.stringify(output).includes(spanMarker))
+  assert.ok(!JSON.stringify(output).includes("<memory_context>"), "注入记忆不应进入替换结果")
+  assert.ok(!JSON.stringify(output).includes("\"sessionID\""), "插件附加字段不应进入替换结果")
+})
+
+test("compaction 视图持久 user 文本变化时 span 替换仍全量回放且不提交归档", async (t) => {
+  const first = readText("src/span-a.ts", 180, 120)
+  const second = readText("src/span-b.ts", 180, 120)
+  const f = await floorFixture(t, {
+    compactSpans: true, protectedToolRounds: 0, maxCutsPerCycle: 1,
+    rounds: [
+      { id: "call_span_a", text: first, path: "src/span-a.ts" },
+      { id: "call_span_b", text: second, path: "src/span-b.ts" },
+    ],
+  })
+  f.request.messages = crossPluginRequestMessages(f.messages)
+  f.hooks.context(f.request)
+  await f.hooks.idle({ sessionID, background: [] })
+  assert.equal(f.queued.length, 1)
+  const queuedUsage = await f.store.sessionUsage(sessionID)
+  assert.equal(queuedUsage.records, 1)
+  assert.equal(queuedUsage.pending, 1, "排队后归档应恰有一份待提交记录")
+  f.appendHistory({ id: f.queued[0]!, type: "compaction", status: "running" })
+  const changed = f.messages.map((message, index) => index === 0
+    ? { ...message, content: [{ type: "text" as const, text: "Changed persistent requirement." }] } : message)
+  const event = { ...f.request, messages: changed } as SessionCompaction
+  const before = JSON.stringify(event.messages)
+  await f.hooks.compaction(event)
+  fullReplay(event, before)
+  assert.ok(f.measurements.some(value => value.event === "fallback" && value.operation === "replacement-span-changed"))
+  const listed = await f.store.list(sessionID)
+  assert.equal(listed.length, 1, "本次计划应只产生一份独占归档")
+  assert.ok(listed.every(record => !record.active), "回退时独占归档应退役为非活跃")
+  const usage = await f.store.sessionUsage(sessionID)
+  assert.equal(usage.pending, 0, "回退后不应残留待提交归档")
+  assert.equal(usage.active, 0)
+  assert.equal(usage.retired, 1)
+})
+
+test("span 结束后插入注入消息时未压缩候选仍被 carry 到计划证据", async (t) => {
+  const first = readText("src/carry-a.ts", 180, 120)
+  const second = readText("src/carry-b.ts", 180, 120)
+  const third = readText("src/carry-c.ts", 180, 120)
+  const f = await floorFixture(t, {
+    compactSpans: true, protectedToolRounds: 0, maxCutsPerCycle: 1,
+    rounds: [
+      { id: "call_carry_a", text: first, path: "src/carry-a.ts" },
+      { id: "call_carry_b", text: second, path: "src/carry-b.ts" },
+      { id: "call_carry_c", text: third, path: "src/carry-c.ts" },
+    ],
+  })
+  const base = crossPluginRequestMessages(f.messages)
+  // base 布局: [memory, user, aA, memory, tA, aB, tB, aC, tC]；
+  // 在 span 结束（tB）之后、call_carry_c 之前插入持久 user 与无 id 注入消息。
+  const midUser = { role: "user", id: "msg_carry_mid", content: [{ type: "text", text: "Continue with the next part." }] } as unknown as SessionContext["messages"][number]
+  const afterSpanMemory = { role: "user", content: [{ type: "text", text: "<memory_context>after-span</memory_context>" }] } as unknown as SessionContext["messages"][number]
+  f.request.messages = [...base.slice(0, 7), midUser, afterSpanMemory, ...base.slice(7)]
+  f.hooks.context(f.request)
+  await f.hooks.idle({ sessionID, background: [] })
+  assert.equal(f.queued.length, 1)
+  const decision = f.measurements.findLast(value => value.event === "planning")
+  assert.ok(decision?.event === "planning")
+  assert.equal(decision.strategy, "spans")
+  const plan = f.storage.get(pendingKey(sessionID)) as { rounds: { identity: { callID: string } }[][] } | undefined
+  assert.ok(plan, "span 计划应已存入 pending 证据")
+  const carried = plan.rounds.flatMap(round => round.map(entry => entry.identity.callID))
+  assert.deepEqual(carried, ["call_carry_c"],
+    "span 之后的无 id 注入不应阻断未压缩候选被 carry 到后续轮次")
 })
