@@ -3,25 +3,25 @@
 <!-- sync-agent-guidance:v1:start -->
 ## 项目定位
 
-OpenCode V2 的确定性增量上下文压缩插件，使用 TypeScript ESM，提供插件与 TUI 入口。
+OpenCode V2 的确定性增量上下文压缩插件，使用 TypeScript ESM，提供插件与 TUI 入口。本仓库为 `Haoming9527/opencode-live-compact` 的 fork（fork 仓库 `whitetrefoil/opencode-live-compact`），当前经本地路径加载使用，暂不自行发布 npm 包（npm 上同名 `opencode-live-compact` 为上游发布版本，不含本 fork 改动）。
 
 ## 事实源与验证
 
-- Node 版本、依赖和命令以 `package.json` 为准。常用验证：`npm run build`、`npm run typecheck`、`npm test`；`npm run test:integration` 使用真实本机 OpenCode，支持版本与门禁以 `tests/plugin.integration.ts` 和 `benchmarks/runner/opencode.ts` 为准。
-- 架构与恢复语义见 `docs/architecture.md`，手工发布流程见 `docs/publishing.md`。用户可见行为、默认值或恢复语义变化时，同步 `README.md`、`README.zh-CN.md` 与相关文档。
-- `benchmarks/results/` 是历史基准证据，不按普通临时输出清理或改写；常规运行输出按 `.gitignore` 中的项目规则处理。
+- Node 版本、依赖和命令以 `package.json` 为准。常用验证：`npm run build`、`npm run typecheck`、`npm test`；`npm run test:integration` 使用真实本机 OpenCode。宿主门禁版本以 `benchmarks/runner/opencode.ts` 为准（当前 2.2.6、2.6.7）：runner 导出版本列表与版本校验/启动入口，`tests/plugin.integration.ts` 与 `scripts/check-host-compatibility.ts` 共同使用该入口；兼容脚本从 runner 派生版本列表，并通过 `OPENCODE_BIN`/`OPENCODE_EXPECTED_VERSION` 驱动集成测试。`npm run test:compatibility` 先构建，再把门禁版本隔离安装到 `.runs/host-compatibility/`（首次需 npm registry 网络），并用对应二进制跑集成测试。`npm run check:dsh-drift` 联网只读查询 GitHub API 比对原版 DSH 基线（退出码 `0` 当前 / `1` 有更新 / `2` 网络或 API 错误；不自动合并、不写文件）。
+- 架构与恢复语义见 `docs/architecture.md`，基准流程见 `benchmarks/README.md`；`docs/publishing.md` 为上游 v0.2.0 发布流程存档参考（本 fork 暂不自行发布 npm，未来若恢复发布须先按其顶部说明更新）。用户可见行为、默认值或恢复语义变化时，同步 `README.md`、`README.zh-CN.md` 与相关文档。
+- `benchmarks/results/` 是历史基准证据，不按普通临时输出清理或改写；新结果目录默认被 `.gitignore` 忽略（当前仅白名单 `2026-11-09-aider-150` 与 `2026-11-09-webbench-react-20`），须按 `benchmarks/README.md` 的显式晋升步骤选入后才进 VCS；常规运行输出在 `.runs/` 等忽略目录。
 
 ## 高风险契约与修改联动
 
-- 上下文替换必须先形成可恢复备份，再通过前缀/哈希、工具配对、活跃工具调用与系统消息校验；备份失败、容量不足或校验失败时保留原上下文。相关修改联动检查 `src/hooks/replacement.ts`、`src/recovery/store.ts` 与恢复/故障测试。
+- 上下文替换必须先形成可恢复备份，再通过前缀/哈希、工具配对、活跃工具调用与系统消息校验；备份失败、容量不足或校验失败时保留原上下文。`src/hooks/ingress.ts` 的 `execute.after` 入站改写是第二条备份优先写路径（`dryRun` 下不注册，只缩短模型可见 `content` 而保留 `output`/`metadata`，失败或备份不成功保留原文）。`src/recovery/integrity.ts` 的 `canonicalPrefixHash` 忽略无持久 `id` 的请求级 `user` 消息，其余消息与顺序严格参与哈希，`src/hooks/replacement.ts` 与 `src/engine/span.ts` 回放共用。相关修改联动检查 `src/hooks/replacement.ts`、`src/hooks/ingress.ts`、`src/engine/span.ts`、`src/recovery/integrity.ts`、`src/recovery/store.ts` 与恢复/故障测试。
 - `recovery-v1` 归档可能含敏感原文。不得弱化私有目录权限、realpath/lstat/O_NOFOLLOW/硬链接防护与跨会话隔离；SQLite、`sessions/`、`quarantine/` 作为同一恢复单元处理，避免部分恢复或清理造成失配。
-- `lc1_<32 hex>` 引用格式及恢复 payload schema 变化时，同步 `src/recovery/integrity.ts`、`src/recovery/payloads.ts`、`src/recovery/restore.ts`、`src/index.ts` 及相关测试。
-- checkpoint 标记与压缩阈值在引擎、hooks、配置、文档和测试间共享；变更时搜索所有引用并同步，不能只改单一策略路径。
-- 宿主版本门禁与 shell 退出提示字符串属于外部兼容契约；变更时同步 `src/engine/eligibility.ts`、集成/基准测试和文档。
+- `lc1_<32 hex>` 引用格式及恢复 payload schema 变化时，同步 `src/recovery/integrity.ts`、`src/recovery/payloads.ts`、`src/recovery/restore.ts`、`src/index.ts` 及相关测试。`src/recovery/search.ts` 在检索侧复刻了 span heading/recipe 与活跃/可重写校验，因此除引用与 payload schema 外，payload/recipe version、span heading、identity 组成（如 partID 参与方式）、归档活跃/提交状态语义变化时，也必须同步 `src/recovery/search.ts`、`src/engine/span.ts`、`src/engine/checkpoint.ts` 及检索再校验与相关测试（`archive-search`、`recall-search` 等）。
+- checkpoint 标记与压缩阈值在引擎、hooks、配置、文档和测试间共享；变更时搜索所有引用并同步，不能只改单一策略路径。须区分 historical 与 inbound 两类 checkpoint 标记及其对后续可压缩边界 floor 的影响（仅 historical 及 span 标记推进 floor，inbound 标记不阻断更早结果，但任一省略标记不得重复压缩或进入 span）；同步范围点名 `src/engine/checkpoint.ts`、`src/engine/reducer.ts`、`src/hooks/replacement.ts`、`src/hooks/ingress.ts`、配置、文档与测试。
+- 宿主版本门禁与 shell 退出提示字符串属于外部兼容契约；变更时同步 `src/engine/eligibility.ts`、`scripts/check-host-compatibility.ts`、`.github/workflows/compatibility.yml`、`docs/publishing.md`（顶部说明/门禁注记）、集成/基准测试和文档。DSH 基线联动：`DSH_BASELINE` 或漂移检查语义变更时，同步 `scripts/check-dsh-drift.ts`、`benchmarks/README.md`、`docs/architecture.md` 附录与 `.github/workflows/dsh-drift.yml`。
 
 ## 投入策略（L2 稳健型）
 
-项目面向公开 npm 用户，在用户本机 OpenCode 进程内运行；恢复归档可能包含敏感原文，故障主要影响本地上下文、数据可靠性与可恢复性。常规替换失败可回退，但清理和恢复错误可能丢失数据。
+项目在用户的本机 OpenCode 进程内运行（当前主要以本地源码路径加载使用，暂不自行发布 npm）；恢复归档可能包含敏感原文，故障主要影响本地上下文、数据可靠性与可恢复性。常规替换失败可回退，但清理和恢复错误可能丢失数据。
 
 - 所有改动保持规范、清晰可读、可维护、职责清晰、低耦合和正确，做好基本错误处理、提示与必要验证，消除明显可避免的隐患；不借机重构或过度工程。
 - 基线之外重点投入数据可靠性、权限隔离、兼容、可恢复性和相关边缘/故障验证；不自动追求企业级并发、性能、遥测或合规建设。

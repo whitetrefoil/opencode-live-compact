@@ -5,6 +5,7 @@ export type SessionDisplay = {
   usage?: { tokens: number; estimated: boolean }
   lastCut?: Receipt
   recall?: string
+  find?: string
 }
 
 const integer = (value: unknown): value is number => Number.isSafeInteger(value) && Number(value) >= 0
@@ -39,10 +40,37 @@ function recallLabel(tool: SessionMessageAssistantTool): string {
     return `Retrieved ${Array.from(result.text).length} characters${result.nextOffset === null ? "" : " · more available"}`
   }
   if (result.status === "invalid_range") return "Recall · invalid range"
+  if (result.status === "no_match") return "Recall · no match"
+  if (result.status === "invalid_query") return "Recall · invalid query"
   const reasons = ["missing", "expired", "unreadable", "storage-unavailable"]
   if (result.status === "unavailable" && typeof result.reason === "string" && reasons.includes(result.reason))
     return `Recall · ${result.reason}`
   return "Recall result unavailable"
+}
+
+const findLabels = new Map([
+  ["invalid_input", "Search · invalid input"],
+  ["invalid_query", "Search · invalid query"],
+  ["invalid_call_id", "Search · invalid call ID"],
+  ["invalid_cursor", "Search · invalid cursor"],
+  ["invalid_limit", "Search · invalid limit"],
+  ["storage-unavailable", "Search · storage-unavailable"],
+])
+
+function findLabel(tool: SessionMessageAssistantTool): string {
+  if (tool.state.status === "streaming" || tool.state.status === "running") return "Searching…"
+  if (tool.state.status === "error") return "Search did not complete"
+  const part = tool.state.content[0]
+  // Only decode bounded output from the named search tool. Never display its query, call ID or matches.
+  if (tool.state.content.length !== 1 || part?.type !== "text" || part.text.length > 30_000) return "Search result unavailable"
+  let result: unknown
+  try { result = JSON.parse(part.text) } catch { return "Search result unavailable" }
+  if (!object(result)) return "Search result unavailable"
+  if (result.status === "ok" && Array.isArray(result.matches)) {
+    return `Found ${result.matches.length} matches${result.incomplete === true ? " · more available" : ""}`
+  }
+  const label = typeof result.status === "string" ? findLabels.get(result.status) : undefined
+  return label ?? "Search result unavailable"
 }
 
 // Read only the latest relevant events. Skip full tool output and native replacement windows.
@@ -80,8 +108,15 @@ export function sessionDisplay(messages: readonly SessionMessageInfo[], model: M
           if (interrupted && (view.recall === "Retrieving…" || tool.state.status === "error")) view.recall = "Recall interrupted"
         }
       }
+      if (!view.find) {
+        const tool = message.content.findLast(part => part.type === "tool" && part.name === "live_compact_find")
+        if (tool?.type === "tool") {
+          view.find = findLabel(tool)
+          if (interrupted && (view.find === "Searching…" || tool.state.status === "error")) view.find = "Search interrupted"
+        }
+      }
     }
-    if (stopUsage && stopCut && view.recall) break
+    if (stopUsage && stopCut && view.recall && view.find) break
   }
   return view
 }
@@ -110,5 +145,6 @@ export function displayLines(view: SessionDisplay, limit: number | undefined, wi
       `Live Compact · ~${number.format(beforeTokens)} → ~${number.format(afterTokens)} · ~${saved} removed (${pct}%) · ${kinds}`)
   }
   if (view.recall) lines.push(view.recall)
+  if (view.find) lines.push(view.find)
   return lines.join(width < 64 ? " · " : "\n")
 }

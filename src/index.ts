@@ -34,7 +34,7 @@ export default Plugin.define({
       registrations.push(await ctx.tool.transform((editor) => {
         editor.add({
           name: "live_compact_status",
-          description: "Check this session's latest Live Compact planning or failure reason and session archive usage. Contains no conversation content.",
+          description: "Check this session's latest Live Compact planning or failure reason, in-memory cumulative statistics for this plugin instance, and on-disk persistent archive usage; pending counts only uncommitted records within an active lease. If the archive catalog cannot be read, archive is {\"unavailable\": true}. Contains no conversation content.",
           options: { codemode: false },
           input: { type: "object", properties: {}, additionalProperties: false },
           execute: async (_input, { sessionID }) => {
@@ -45,7 +45,7 @@ export default Plugin.define({
         })
         editor.add({
           name: "live_compact_recall",
-          description: "Retrieve exact text from a Live Compact checkpoint in this session. Use the reference printed in the checkpoint and continue with nextOffset as needed. Optional query performs a case-sensitive literal search within that reference from offset and returns the first match with bounded context.",
+          description: "Retrieve exact text from a Live Compact checkpoint in this session. Use the reference printed in the checkpoint and continue with nextOffset as needed. If you do not have a reference yet or need to locate content across this session's archives, call live_compact_find first. Optional query performs a case-sensitive literal search within that reference from offset and returns the first match with bounded context; when a query search succeeds it also returns nextQueryOffset, and to continue searching the same reference call again with the same reference and query and set offset to nextQueryOffset.",
           options: { codemode: false },
           input: {
             type: "object",
@@ -68,7 +68,7 @@ export default Plugin.define({
         })
         editor.add({
           name: "live_compact_find",
-          description: "Locate archived Live Compact references in this session by exact literal query or exact tool callID. Returns only reference locations and offsets for live_compact_recall, never archived text, arguments or reasoning.",
+          description: "Locate archived Live Compact references in this session by exact literal query or exact tool callID. Provide exactly one of query or callID; providing both or neither returns invalid_input. Searches the current session's committed, active archives. When the result has incomplete: true, call again with nextCursor as cursor until incomplete is false. Returns only reference locations and offsets for live_compact_recall, never archived text, arguments or reasoning.",
           options: { codemode: false },
           input: {
             type: "object",

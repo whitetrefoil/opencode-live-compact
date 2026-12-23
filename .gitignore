@@ -423,7 +423,6 @@ $RECYCLE.BIN/
 _*
 !_*.scss
 dist/
-docs/
 lib/
 test_results/
 auto-imports.d.ts

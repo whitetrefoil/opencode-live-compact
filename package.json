@@ -15,11 +15,11 @@
   ],
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/Haoming9527/opencode-live-compact.git"
+    "url": "git+https://github.com/whitetrefoil/opencode-live-compact.git"
   },
-  "homepage": "https://github.com/Haoming9527/opencode-live-compact#readme",
+  "homepage": "https://github.com/whitetrefoil/opencode-live-compact",
   "bugs": {
-    "url": "https://github.com/Haoming9527/opencode-live-compact/issues"
+    "url": "https://github.com/whitetrefoil/opencode-live-compact/issues"
   },
   "type": "module",
   "exports": {
