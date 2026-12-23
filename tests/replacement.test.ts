@@ -10,6 +10,7 @@ import {
   hasOmittedCheckpoint,
   isHistoricalCheckpoint,
   isIngressCheckpoint,
+  spanMarker,
 } from "../src/engine/checkpoint.ts"
 import type { Candidate } from "../src/engine/eligibility.ts"
 import { eligibleResult } from "../src/engine/eligibility.ts"
@@ -539,6 +540,97 @@ test("历史 L2 标记（普通、超长与诊断）仍推进 floor 并阻止更
     assert.equal(decision.counts?.beforeCheckpoint, 1, kind)
     assert.equal((await f.store.list(sessionID)).length, 0, kind)
   })
+})
+
+test("请求前缀含无 id 用户记忆消息时个体替换仍可应用", async (t) => {
+  const oldText = readText("src/old.ts", 180, 120)
+  const f = await floorFixture(t, {
+    compactSpans: false, protectedToolRounds: 1, maxCutsPerCycle: 1,
+    rounds: [
+      { id: "call_old", text: oldText, path: "src/old.ts" },
+      { id: "call_recent", text: "recent result", path: "src/recent.ts" },
+    ],
+  })
+  const memory = (text: string): SessionContext["messages"][number] => ({
+    role: "user", content: [{ type: "text", text }],
+  })
+  f.request.messages = [
+    memory("<memory_context>first memory</memory_context>"),
+    memory("<memory_context>second memory</memory_context>"),
+    ...f.messages,
+  ]
+  f.hooks.context(f.request)
+  await f.hooks.idle({ sessionID, background: [] })
+  assert.equal(f.queued.length, 1)
+  const decision = f.measurements.findLast(value => value.event === "planning")
+  assert.ok(decision?.event === "planning")
+  assert.equal(decision.strategy, "individual")
+  f.appendHistory({ id: f.queued[0]!, type: "compaction", status: "running" })
+  const event = { ...f.request, messages: f.messages } as SessionCompaction
+  await f.hooks.compaction(event)
+  assert.equal(event.result?.metadata?.liveCompact, "replacement-v1")
+  assert.ok(!f.measurements.some(value => value.event === "fallback" && value.operation === "replacement-prefix-changed"))
+  const output = event.result!.native!.messages as SessionContext["messages"]
+  assert.equal(JSON.stringify(output[0]), JSON.stringify(f.messages[0]))
+  const oldAfter = toolResultText(output, "call_old")
+  assert.ok(oldAfter && oldAfter.includes("[Live Compact omitted "))
+  assert.equal(toolResultText(output, "call_recent"), "recent result")
+})
+
+test("含无 id 用户记忆消息时修改持久 user 消息仍拒绝替换", async (t) => {
+  const oldText = readText("src/old.ts", 180, 120)
+  const f = await floorFixture(t, {
+    compactSpans: false, protectedToolRounds: 1, maxCutsPerCycle: 1,
+    rounds: [
+      { id: "call_old", text: oldText, path: "src/old.ts" },
+      { id: "call_recent", text: "recent result", path: "src/recent.ts" },
+    ],
+  })
+  const memory: SessionContext["messages"][number] = {
+    role: "user", content: [{ type: "text", text: "<memory_context>memory</memory_context>" }],
+  }
+  f.request.messages = [memory, ...f.messages]
+  f.hooks.context(f.request)
+  await f.hooks.idle({ sessionID, background: [] })
+  assert.equal(f.queued.length, 1)
+  f.appendHistory({ id: f.queued[0]!, type: "compaction", status: "running" })
+  const changed = f.messages.map((message, index) => index === 0
+    ? { ...message, content: [{ type: "text" as const, text: "Changed persistent requirement." }] } : message)
+  const event = { ...f.request, messages: changed } as SessionCompaction
+  const before = JSON.stringify(event.messages)
+  await f.hooks.compaction(event)
+  fullReplay(event, before)
+  assert.ok(f.measurements.some(value => value.event === "fallback" && value.operation === "replacement-prefix-changed"))
+})
+
+test("请求前缀含无 id 用户记忆消息时 span 替换仍可应用", async (t) => {
+  const first = readText("src/span-a.ts", 180, 120)
+  const second = readText("src/span-b.ts", 180, 120)
+  const f = await floorFixture(t, {
+    compactSpans: true, protectedToolRounds: 0, maxCutsPerCycle: 1,
+    rounds: [
+      { id: "call_span_a", text: first, path: "src/span-a.ts" },
+      { id: "call_span_b", text: second, path: "src/span-b.ts" },
+    ],
+  })
+  const memory: SessionContext["messages"][number] = {
+    role: "user", content: [{ type: "text", text: "<memory_context>memory</memory_context>" }],
+  }
+  f.request.messages = [memory, ...f.messages]
+  f.hooks.context(f.request)
+  await f.hooks.idle({ sessionID, background: [] })
+  assert.equal(f.queued.length, 1)
+  const decision = f.measurements.findLast(value => value.event === "planning")
+  assert.ok(decision?.event === "planning")
+  assert.equal(decision.strategy, "spans")
+  f.appendHistory({ id: f.queued[0]!, type: "compaction", status: "running" })
+  const event = { ...f.request, messages: f.messages } as SessionCompaction
+  await f.hooks.compaction(event)
+  assert.equal(event.result?.metadata?.liveCompact, "replacement-v1")
+  assert.ok(!f.measurements.some(value => value.event === "fallback" && value.operation === "replacement-span-changed"))
+  const output = event.result!.native!.messages as SessionContext["messages"]
+  assert.ok(JSON.stringify(output).includes(spanMarker))
+  assert.equal(JSON.stringify(output[0]), JSON.stringify(f.messages[0]))
 })
 
 test("L1 入站检查点不被跨片段合并：两侧短结果不能组成整段归档", async (t) => {

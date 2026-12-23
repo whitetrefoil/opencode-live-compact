@@ -1,5 +1,5 @@
 import type { SessionContext } from "@opencode/plugin/promise/session"
-import { hashText, recoveryReference } from "../recovery/integrity.ts"
+import { canonicalPrefixHash, hashText, recoveryReference } from "../recovery/integrity.ts"
 import { tokensAfterPart } from "../hooks/context.ts"
 import type { PreserveInput, RecoveryRecord } from "../recovery/store.ts"
 import type { EligibleResult } from "./eligibility.ts"
@@ -356,7 +356,7 @@ export function applySpans(messages: readonly Message[], records: readonly Recov
     selected.push({ start, end, replacement })
   }
   selected.sort((left, right) => left.start - right.start)
-  if (hashText(JSON.stringify(messages.slice(0, selected[0]!.start))) !== prefixHash) return
+  if (canonicalPrefixHash(messages, selected[0]!.start) !== prefixHash) return
   const result: Message[] = []
   let cursor = 0
   for (const span of selected) {

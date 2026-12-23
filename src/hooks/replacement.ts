@@ -10,7 +10,7 @@ import { createPlanningDiagnostics, planCuts, scorePlan, withinCacheRebuildBudge
 import type { Candidate } from "../engine/planner.ts"
 import { applySpans, planSpans, isSpanCheckpoint } from "../engine/span.ts"
 import type { Collector } from "../metrics/collector.ts"
-import { hashText } from "../recovery/integrity.ts"
+import { canonicalPrefixHash, hashText } from "../recovery/integrity.ts"
 import type { RecoveryStore } from "../recovery/store.ts"
 import { completedProse, completedRounds, completedTurnTokens, pairKey, proseCandidate, visibleTargets } from "../state/reconciliation.ts"
 import { cutReceipt } from "../metrics/receipt.ts"
@@ -251,7 +251,7 @@ export function replacementHooks(ctx: Context, config: Config, store: RecoverySt
         return exit === undefined ? [] : [[cut.reference, exit]]
       }))
       const plan: Pending = { ...(Object.keys(shellExits).length && { shellExits }), id: planId, model: request.model, turn: turn.id,
-        prefixHash: hashText(JSON.stringify(request.messages.slice(0, Math.min(...positions)))),
+        prefixHash: canonicalPrefixHash(request.messages, Math.min(...positions)),
         primaryOverheadTokens: total - suffix[0]!,
         references, rounds: tail, prose: keptProse, saved, suffix: rebuilt, strategy: useSpans ? "spans" : "individual",
         planningMs: performance.now() - started }
@@ -323,7 +323,7 @@ export function replacementHooks(ctx: Context, config: Config, store: RecoverySt
           replacements.set(match.index, { partIndex: match.partIndex, checkpoint: record.checkpoint })
         }
       }
-      if (!spanMessages && hashText(JSON.stringify(event.messages.slice(0, Math.min(...replacements.keys())))) !== plan.prefixHash) return preserve("replacement-prefix-changed")
+      if (!spanMessages && canonicalPrefixHash(event.messages, Math.min(...replacements.keys())) !== plan.prefixHash) return preserve("replacement-prefix-changed")
       const messages = spanMessages ?? full.map((message, index): typeof message => {
         const replacement = replacements.get(index)
         if (!replacement) return message
