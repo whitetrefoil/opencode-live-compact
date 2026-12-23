@@ -80,6 +80,19 @@ const recallID = (stage: number) => `call_lc_recall_${stage}`;
 // 独立检索阶段避开 shell 用例的 22/23 与 24/25 分配。
 const recallSearchStage = 26;
 const recallSearchNextID = (stage: number) => `${recallID(stage)}_next`;
+const ingressStage = 30;
+const ingressFailureStage = 31;
+const ingressReadID = "call_lc_ingress_read";
+const ingressFindCallID = "call_lc_ingress_find_call";
+const ingressFindQueryID = "call_lc_ingress_find_query";
+const ingressRecallID = "call_lc_ingress_recall";
+const ingressStatusID = "call_lc_ingress_status";
+const ingressFailureReadID = "call_lc_ingress_failure_read";
+const ingressQuery = "ingress-diagnostic-marker";
+const ingressDefaultStage = 32;
+const ingressDefaultReadID = "call_lc_ingress_default_read";
+const ingressDefaultRecallID = "call_lc_ingress_default_recall";
+const ingressLargeQuery = "ingress-large-target-marker-7f3a9c";
 const reasoningText = (id: string) => `Inspect ${id} before continuing the offline fixture. Preserve this reasoning exactly. 🔍`;
 const archiveMarker = /\[Live Compact omitted .* reference (lc1_[0-9a-f]{32}) and offset (\d+) /;
 // A roomy fixture model makes any accidental near-capacity trigger observable.
@@ -157,6 +170,40 @@ async function scriptedProvider(span = false, reads = 5, reasoning = false) {
         assert.equal(typeof found.nextQueryOffset, "number");
         call = { id: recallSearchNextID(stage), name: "live_compact_recall", input: {
           reference: previousReference, offset: found.nextQueryOffset, limit: 64, query: "original 0:0 🔍" } };
+      }
+      if (stage === ingressStage) {
+        if (!result(request, ingressReadID)) {
+          call = { id: ingressReadID, name: "read", input: { path: "ingress-fixture.txt" } };
+        } else if (!result(request, ingressFindCallID)) {
+          call = { id: ingressFindCallID, name: "live_compact_find", input: { callID: ingressReadID } };
+        } else if (!result(request, ingressFindQueryID)) {
+          call = { id: ingressFindQueryID, name: "live_compact_find", input: { query: ingressQuery } };
+        } else if (!result(request, ingressRecallID)) {
+          const found = JSON.parse(contentText(result(request, ingressFindCallID)) ?? "null") as {
+            status?: string;
+            matches?: readonly { reference?: string }[];
+          };
+          assert.equal(found.status, "ok");
+          assert.ok(found.matches?.length);
+          call = { id: ingressRecallID, name: "live_compact_recall", input: {
+            reference: found.matches[0]?.reference, offset: 0, limit: 2_048 } };
+        } else if (!result(request, ingressStatusID)) {
+          call = { id: ingressStatusID, name: "live_compact_status", input: {} };
+        }
+      }
+      if (stage === ingressFailureStage && !result(request, ingressFailureReadID)) {
+        call = { id: ingressFailureReadID, name: "read", input: { path: "ingress-fixture.txt" } };
+      }
+      if (stage === ingressDefaultStage) {
+        if (!result(request, ingressDefaultReadID)) {
+          call = { id: ingressDefaultReadID, name: "read", input: { path: "ingress-large-fixture.ts" } };
+        } else if (!result(request, ingressDefaultRecallID)) {
+          const visible = contentText(result(request, ingressDefaultReadID));
+          const match = visible?.match(archiveMarker);
+          assert.ok(match?.[1], "large read should be ingress-shortened under the default threshold");
+          call = { id: ingressDefaultRecallID, name: "live_compact_recall", input: {
+            reference: match[1], offset: 0, limit: 128, query: ingressLargeQuery } };
+        }
       }
       if (stage === 6 && !call) {
         response.writeHead(422, { "Content-Type": "application/json" });
@@ -422,6 +469,8 @@ test("stock OpenCode applies completed-turn cuts, recalls originals and resumes 
     const status = JSON.parse(contentText(result(statusRequests.at(-1)!, "call_lc_status")) ?? "null");
     assert.equal(status.planning.event, "planning");
     assert.equal(typeof status.planning.reason, "string");
+    assert.ok(status.totals && typeof status.totals === "object" && !Array.isArray(status.totals));
+    assert.ok(status.archive && typeof status.archive === "object" && !Array.isArray(status.archive));
     assert.ok(!JSON.stringify(status).includes("Paragraph 0:"), "status must not expose transcript content");
 
     const searchRequests = await run(recallSearchStage);
@@ -960,4 +1009,230 @@ test("stock OpenCode shell produces recoverable Node and TypeScript failure card
     }
     assert.equal(provider.compactionRequests.length, 0);
   } finally { await host?.close(); await provider.close(); }
+});
+
+test("stock OpenCode L1 ingress shortens the first visible result, supports find and exact recall, and preserves originals on backup failure", { timeout: 160_000 }, async (t) => {
+  const provider = await scriptedProvider();
+  const ingressLines = Array.from({ length: 28 }, (_, index) =>
+    index === 15 ? `export const marker = "${ingressQuery}";`
+      : `export const ingress_${index} = "offline fixture sample payload";`);
+  const ingressOriginal = [
+    `Read file ingress-fixture.txt, lines 1-${ingressLines.length}`,
+    ...ingressLines.map((line, index) => `${index + 1}: ${line}`),
+  ].join("\n");
+  const ingressLargeLines = Array.from({ length: 400 }, (_, index) =>
+    index === 200 ? `export const target = "${ingressLargeQuery}";`
+      : `export const wide_${index} = "${"large-fixture-payload-".repeat(3)}";`);
+  const ingressLargeOriginal = [
+    `Read file ingress-large-fixture.ts, lines 1-${ingressLargeLines.length}`,
+    ...ingressLargeLines.map((line, index) => `${index + 1}: ${line}`),
+  ].join("\n");
+  try {
+    await t.test("success path", { timeout: 80_000 }, async (t) => {
+      const root = await mkdtemp(join(tmpdir(), "lc-ingress-host-"));
+      t.after(() => rm(root, { recursive: true, force: true, maxRetries: 3 }));
+      const directory = join(root, "workspace");
+      const signal = AbortSignal.any([t.signal, AbortSignal.timeout(75_000)]);
+      let host: Awaited<ReturnType<typeof startOpenCode>> | undefined;
+      try {
+        assert.ok([...ingressOriginal].length <= 2_048, "fixture must fit into one recall page");
+        assert.ok(estimateTokens(ingressOriginal) >= 200, "fixture must cross the ingress threshold");
+        await writePluginFixture(root, directory, provider.baseURL, false, 0,
+          { ingress: true, ingressMinimumTokens: 200 });
+        await writeFile(join(directory, "ingress-fixture.txt"), ingressLines.join("\n"));
+        host = await startOpenCode({ directory, profile: join(root, "profile"), signal, offline: true });
+        await waitForModel(host.client, signal);
+        const session = await host.client.session.create({
+          title: "L1 ingress", model: { providerID: "local", id: "fixture" },
+        }, { signal });
+        assert.equal((await prompt(host.client, session.id, ingressStage, signal)).outcome, "succeeded");
+        assert.deepEqual(provider.errors, []);
+        const requests = provider.requests.get(ingressStage);
+        assert.ok(requests);
+        assert.equal(requests.length, 6, "read, find by callID, find by query, recall, status and final answer");
+        const [beforeTool, firstVisible, afterFindCall, afterFindQuery, afterRecall, afterStatus] = requests;
+        assert.ok(beforeTool && firstVisible && afterFindCall && afterFindQuery && afterRecall && afterStatus);
+        assert.equal(result(beforeTool, ingressReadID), undefined);
+
+        const visible = contentText(result(firstVisible, ingressReadID));
+        assert.ok(visible, "the first model-visible request after read must contain its result");
+        const marker = visible.match(archiveMarker);
+        assert.ok(marker?.[1], `expected an ingress checkpoint marker: ${visible.slice(0, 200)}`);
+        const reference = marker[1];
+        assert.ok(visible.length < ingressOriginal.length);
+        assert.ok(estimateTokens(visible) < estimateTokens(ingressOriginal));
+        assert.equal(visible.includes(ingressQuery), false, "omitted middle line must not reach the first visible view");
+        assert.match(visible, /^Read file ingress-fixture\.txt, lines 1-28\n/);
+        assert.ok(visible.includes("from this inbound tool result"));
+        assert.equal(visible.includes("historical"), false);
+        for (const request of requests.slice(1)) {
+          assert.equal(contentText(result(request, ingressReadID)), visible,
+            "later steps must keep the same shortened tool result");
+        }
+
+        const foundCall = JSON.parse(contentText(result(afterFindCall, ingressFindCallID)) ?? "null");
+        assert.equal(foundCall.status, "ok");
+        assert.ok(Array.isArray(foundCall.matches));
+        const byCall = foundCall.matches.find((item: { reference?: string }) => item.reference === reference);
+        assert.ok(byCall, "find by original callID must locate the L1 reference");
+        assert.equal(byCall.offset, 0);
+
+        const foundQuery = JSON.parse(contentText(result(afterFindQuery, ingressFindQueryID)) ?? "null");
+        assert.equal(foundQuery.status, "ok");
+        assert.ok(Array.isArray(foundQuery.matches));
+        const expectedOffset = [...ingressOriginal.slice(0, ingressOriginal.indexOf(ingressQuery))].length;
+        const byQuery = foundQuery.matches.find((item: { reference?: string }) => item.reference === reference);
+        assert.ok(byQuery, "find by literal query must locate the L1 reference");
+        assert.equal(byQuery.offset, expectedOffset);
+        assert.equal(byQuery.matchLength, [...ingressQuery].length);
+
+        const recalled = JSON.parse(contentText(result(afterRecall, ingressRecallID)) ?? "null");
+        assert.equal(recalled.status, "ok");
+        assert.equal(recalled.reference, reference);
+        assert.equal(recalled.offset, 0);
+        assert.equal(recalled.text, ingressOriginal);
+        assert.equal(recalled.nextOffset, null);
+
+        const status = JSON.parse(contentText(result(afterStatus, ingressStatusID)) ?? "null");
+        assert.ok(status && typeof status === "object");
+        assert.ok(status.totals && typeof status.totals === "object" && !Array.isArray(status.totals));
+        assert.ok(status.archive && typeof status.archive === "object" && !Array.isArray(status.archive));
+        assert.equal(status.totals.ingressCount, 1);
+        assert.ok(status.totals.ingressEstimatedSavedTokens > 0);
+        assert.ok(status.totals.totalEstimatedSavedTokens >= status.totals.ingressEstimatedSavedTokens);
+        assert.ok(status.totals.recallSuccess >= 1);
+        assert.ok(status.totals.searchSuccess >= 2);
+        assert.equal(status.archive.unavailable, undefined);
+        assert.ok(status.archive.records >= 1 && status.archive.active >= 1 && status.archive.bytes > 0);
+        assert.equal(JSON.stringify(status).includes(ingressQuery), false, "status must not expose text content");
+
+        await host.close();
+        host = undefined;
+        const metrics = (await readFile(join(root, "metrics.jsonl"), "utf8")).trim().split("\n")
+          .map((line) => JSON.parse(line) as Record<string, unknown>).filter((row) => row.sessionID === session.id);
+        const ingressRows = metrics.filter((row) => row.event === "ingress");
+        assert.equal(ingressRows.length, 1);
+        assert.equal(ingressRows[0]?.estimatedSavedTokens,
+          estimateTokens(ingressOriginal) - estimateTokens(visible));
+        assert.equal(JSON.stringify(metrics).includes(ingressQuery), false, "metrics must not log original text");
+      } finally {
+        await host?.close();
+      }
+    });
+
+    await t.test("default threshold large read", { timeout: 80_000 }, async (t) => {
+      const root = await mkdtemp(join(tmpdir(), "lc-ingress-host-default-"));
+      t.after(() => rm(root, { recursive: true, force: true, maxRetries: 3 }));
+      const directory = join(root, "workspace");
+      const signal = AbortSignal.any([t.signal, AbortSignal.timeout(75_000)]);
+      let host: Awaited<ReturnType<typeof startOpenCode>> | undefined;
+      try {
+        const fileContent = ingressLargeLines.join("\n");
+        const fileBytes = Buffer.byteLength(fileContent, "utf8");
+        const originalBytes = Buffer.byteLength(ingressLargeOriginal, "utf8");
+        assert.ok(fileBytes >= 33 * 1024 && fileBytes <= 45 * 1024,
+          `large fixture file must stay within 33-45 KiB: ${fileBytes}`);
+        assert.ok(originalBytes >= 33 * 1024 && originalBytes <= 45 * 1024,
+          `large read output must stay within 33-45 KiB: ${originalBytes}`);
+        assert.ok(estimateTokens(ingressLargeOriginal) >= 8_000,
+          `large read must cross the default ingress threshold: ${estimateTokens(ingressLargeOriginal)}`);
+        // 只启用 ingress，使用真实默认 ingressMinimumTokens=8000 验证宿主行为。
+        await writePluginFixture(root, directory, provider.baseURL, false, 0, { ingress: true });
+        await writeFile(join(directory, "ingress-large-fixture.ts"), fileContent);
+        host = await startOpenCode({ directory, profile: join(root, "profile"), signal, offline: true });
+        await waitForModel(host.client, signal);
+        const session = await host.client.session.create({
+          title: "L1 ingress default threshold", model: { providerID: "local", id: "fixture" },
+        }, { signal });
+        assert.equal((await prompt(host.client, session.id, ingressDefaultStage, signal)).outcome, "succeeded");
+        assert.deepEqual(provider.errors, []);
+        const requests = provider.requests.get(ingressDefaultStage);
+        assert.ok(requests);
+        assert.equal(requests.length, 3, "read, recall by reference and final answer");
+        const [beforeTool, firstVisible, afterRecall] = requests;
+        assert.ok(beforeTool && firstVisible && afterRecall);
+        assert.equal(result(beforeTool, ingressDefaultReadID), undefined);
+
+        const visible = contentText(result(firstVisible, ingressDefaultReadID));
+        assert.ok(visible, "the first model-visible request after large read must contain its result");
+        const marker = visible.match(archiveMarker);
+        assert.ok(marker?.[1], "large read should carry an ingress checkpoint under the default threshold");
+        const reference = marker[1];
+        assert.ok(visible.length < ingressLargeOriginal.length);
+        assert.ok(estimateTokens(visible) < estimateTokens(ingressLargeOriginal));
+        assert.equal(visible.includes(ingressLargeQuery), false,
+          "the middle target marker must be omitted from the first visible view");
+        assert.match(visible, /^Read file ingress-large-fixture\.ts, lines 1-400\n/);
+        assert.ok(visible.includes("from this inbound tool result"));
+        assert.equal(visible.includes("historical"), false);
+        assert.equal(contentText(result(afterRecall, ingressDefaultReadID)), visible);
+
+        const recalled = JSON.parse(contentText(result(afterRecall, ingressDefaultRecallID)) ?? "null");
+        assert.equal(recalled.status, "ok");
+        assert.equal(recalled.reference, reference);
+        assert.equal(recalled.query, ingressLargeQuery);
+        const expectedOffset = [...ingressLargeOriginal.slice(0, ingressLargeOriginal.indexOf(ingressLargeQuery))].length;
+        assert.equal(recalled.matchOffset, expectedOffset);
+        assert.equal(recalled.matchLength, [...ingressLargeQuery].length);
+        assert.equal(recalled.offset, expectedOffset);
+        assert.equal(recalled.text, [...ingressLargeOriginal].slice(expectedOffset, expectedOffset + 128).join(""));
+        assert.ok(recalled.text.startsWith(ingressLargeQuery));
+        assert.equal(recalled.nextOffset, expectedOffset + 128);
+        assert.equal(recalled.nextQueryOffset, expectedOffset + [...ingressLargeQuery].length);
+
+        await host.close();
+        host = undefined;
+        const metrics = (await readFile(join(root, "metrics.jsonl"), "utf8")).trim().split("\n")
+          .map((line) => JSON.parse(line) as Record<string, unknown>).filter((row) => row.sessionID === session.id);
+        const ingressRows = metrics.filter((row) => row.event === "ingress");
+        assert.equal(ingressRows.length, 1);
+        assert.equal(ingressRows[0]?.estimatedSavedTokens,
+          estimateTokens(ingressLargeOriginal) - estimateTokens(visible));
+        assert.equal(JSON.stringify(metrics).includes(ingressLargeQuery), false,
+          "metrics must not log original text");
+      } finally {
+        await host?.close();
+      }
+    });
+
+    await t.test("backup failure keeps original", { timeout: 80_000 }, async (t) => {
+      const root = await mkdtemp(join(tmpdir(), "lc-ingress-host-failure-"));
+      t.after(() => rm(root, { recursive: true, force: true, maxRetries: 3 }));
+      const directory = join(root, "workspace");
+      const signal = AbortSignal.any([t.signal, AbortSignal.timeout(75_000)]);
+      let host: Awaited<ReturnType<typeof startOpenCode>> | undefined;
+      try {
+        await writePluginFixture(root, directory, provider.baseURL, false, 0,
+          { ingress: true, ingressMinimumTokens: 200 });
+        await writeFile(join(directory, "ingress-fixture.txt"), ingressLines.join("\n"));
+        await writeFile(join(root, "archive"), "This file prevents archive directory creation.");
+        host = await startOpenCode({ directory, profile: join(root, "profile"), signal, offline: true });
+        await waitForModel(host.client, signal);
+        const session = await host.client.session.create({
+          title: "L1 ingress failure", model: { providerID: "local", id: "fixture" },
+        }, { signal });
+        assert.equal((await prompt(host.client, session.id, ingressFailureStage, signal)).outcome, "succeeded");
+        assert.deepEqual(provider.errors, []);
+        const requests = provider.requests.get(ingressFailureStage);
+        assert.ok(requests);
+        assert.equal(requests.length, 2);
+        const afterRead = requests[1]!;
+        const visible = contentText(result(afterRead, ingressFailureReadID));
+        assert.equal(visible, ingressOriginal, "failed backup must keep the full original result");
+        assert.equal(visible?.includes("[Live Compact omitted"), false);
+        assert.ok(visible?.includes(ingressQuery));
+        await host.close();
+        host = undefined;
+        const metrics = (await readFile(join(root, "metrics.jsonl"), "utf8")).trim().split("\n")
+          .map((line) => JSON.parse(line) as Record<string, unknown>).filter((row) => row.sessionID === session.id);
+        assert.ok(metrics.some((row) => row.event === "fallback" && row.operation === "ingress"));
+        assert.equal(metrics.some((row) => row.event === "ingress"), false);
+        assert.equal(JSON.stringify(metrics).includes(ingressQuery), false);
+      } finally {
+        await host?.close();
+      }
+    });
+  } finally {
+    await provider.close();
+  }
 });

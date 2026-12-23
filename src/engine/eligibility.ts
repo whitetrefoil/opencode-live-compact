@@ -1,7 +1,7 @@
 import type { Context } from "@opencode/plugin/promise/plugin";
 import type { SessionContext } from "@opencode/plugin/promise/session";
 import type { RecoveryIdentity } from "../recovery/integrity.ts";
-import { isSpanCheckpoint } from "./checkpoint.ts";
+import { hasOmittedCheckpoint, isSpanCheckpoint } from "./checkpoint.ts";
 
 type History = Awaited<ReturnType<Context["session"]["context"]>>;
 type Assistant = Extract<History[number], { type: "assistant" }>;
@@ -30,7 +30,6 @@ export interface EligibleResult {
 const readHeader = /^Read (file|directory) (.+), (lines|entries) (\d+)-(\d+)$/;
 const protectedDirectories = /^(?:\.(?:agents?|claude|codex|cursor|git|github|opencode|rules|ssh)|instructions?)$/i;
 const protectedNames = /^(?:agents?|claude|gemini|codex|readme|skill|instructions?|.+\.instructions|\.env|\.netrc|\.npmrc)(?:\..*)?$|\.(?:log|pem|key)$/i;
-const checkpoint = "[Live Compact omitted ";
 
 const hasProviderMetadata = (value: object) => "providerMetadata" in value && value.providerMetadata !== undefined;
 const isObject = (value: unknown): value is Record<string, unknown> =>
@@ -160,16 +159,32 @@ function eligibleShell(tool: Tool, sourceText: string): EligibleResult | undefin
   return { sourceText, entries, trailer: [], firstEntry: 1, unit: "lines", observation: "The host recorded exit code 0." };
 }
 
+// 保护旧回复中的高信号语句：已定、否决、待确认、约束、阻塞、下一步、失败/错误、明确决策与待办等。
+// 中文只匹配明确的结论或待办语义，普通叙述中的“选择”“决定”“确认”不算高信号，避免误拒整段回复。
+const proseHighSignal = new RegExp([
+  String.raw`\b(?:must|required|constraint|decision|decided|unresolved|blocker|failed|error)\b`,
+  String.raw`已定(?!义|位|期|价|时|制|量|额|向|理)|已决定|已确认|已确定|已敲定|定案|拍板|决定(?:采用|选用|改用|放弃)|最终选择(?:了)?\s*(?:方案|选项|[A-Za-z0-9])|改用(?:方案|选项|[A-Za-z0-9])`,
+  String.raw`否决`,
+  String.raw`(?<!期)待确认|待定|待决|未定(?!义|位|期|价|时|制|量|额|向|理)|未决|未解决|未确认|未确定|悬而未决`,
+  String.raw`(?:等待|等)[^。；，,\n]{0,16}确认(?:后|再|之后|完成)?|待[^。；，,\n]{1,16}确认`,
+  String.raw`(?:暂时|暂|先)?不要(?:修改|改动|更改|改|删除|删|提交|推送|覆盖|执行|处理)|暂(?:时)?不(?:修改|改动|更改|改|删除|删|提交|推送|覆盖|执行|处理)`,
+  String.raw`后续(?:需要|需|待|要|还需|还待)(?:处理|跟进|修复|完成|解决)|待处理(?:的)?(?:问题|事项|任务)`,
+  String.raw`约束|限制条件|前提条件|硬性要求|要求|必须|务必|不得|禁止|不允许`,
+  String.raw`(?<![非无])阻塞`,
+  String.raw`下一步`,
+  String.raw`失败|错误|报错|异常|出错|未通过|不通过`,
+].join("|"), "i");
+
 function eligibleProse(sourceText: string): EligibleResult | undefined {
   const entries = sourceText.split("\n");
-  if (entries.length < 3 || /\b(?:must|required|constraint|decision|decided|unresolved|blocker|failed|error)\b/i.test(sourceText)) return;
+  if (entries.length < 3 || proseHighSignal.test(sourceText)) return;
   return { sourceText, entries, trailer: [], firstEntry: 1, unit: "lines",
     observation: "These are excerpts of a previous assistant response." };
 }
 
 export function eligibleResult(candidate: Candidate): EligibleResult | undefined {
   const sourceText = originalText(candidate);
-  if (!sourceText || sourceText.includes(checkpoint) || isSpanCheckpoint(sourceText)) return;
+  if (!sourceText || hasOmittedCheckpoint(sourceText) || isSpanCheckpoint(sourceText)) return;
   switch (candidate.tool.name) {
     case "read": return eligibleRead(candidate.tool, sourceText);
     case "glob": return eligibleGlob(candidate.tool, sourceText);

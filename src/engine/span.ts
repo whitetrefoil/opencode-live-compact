@@ -6,7 +6,7 @@ import type { EligibleResult } from "./eligibility.ts"
 import { canRewriteToolResult, eligibleResult, visibleToolText, replaceToolText, matchingExitNotice } from "./eligibility.ts"
 import type { Candidate, PlannerOptions } from "./planner.ts"
 import { recordPlanEvaluation, scorePlan, withinCacheRebuildBudget } from "./planner.ts"
-import { spanMarker, isSpanCheckpoint } from "./checkpoint.ts"
+import { spanMarker, isSpanCheckpoint, hasOmittedCheckpoint } from "./checkpoint.ts"
 export { spanMarker, isSpanCheckpoint } from "./checkpoint.ts"
 
 type Message = SessionContext["messages"][number]
@@ -30,7 +30,7 @@ function hasProviderMetadata(value: object) {
 function checkpointed(message: Message) {
   return message.content.some(part => {
     const text = "text" in part ? part.text : part.type === "tool-result" ? visibleToolText(part)?.text : undefined
-    return typeof text === "string" && (isSpanCheckpoint(text) || text.includes("[Live Compact omitted "))
+    return typeof text === "string" && (isSpanCheckpoint(text) || hasOmittedCheckpoint(text))
   })
 }
 

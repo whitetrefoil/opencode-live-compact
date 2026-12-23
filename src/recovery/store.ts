@@ -1,6 +1,6 @@
 import { DatabaseSync } from "node:sqlite";
 import { hashText, isRecoveryReference, recoveryReference, type RecoveryIdentity } from "./integrity.ts";
-import { privateArchivePath } from "./private-directory.ts";
+import { existingPrivateArchivePath, privateArchivePath } from "./private-directory.ts";
 import { RecoveryPayloads } from "./payloads.ts";
 
 export interface RecoveryStoreOptions {
@@ -32,6 +32,42 @@ export interface RecoveryRecord extends RecoveryPlan {
 export type RecallLookup =
   | { status: "ok"; record: RecoveryRecord }
   | { status: "unavailable"; reason: "missing" | "expired" | "unreadable" | "storage-unavailable" };
+
+export interface SessionUsage {
+  readonly records: number;
+  readonly bytes: number;
+  /** 未退役记录数，包含尚未提交的待提交记录。 */
+  readonly active: number;
+  /** 尚未正式提交且受租约保护的活跃记录数。 */
+  readonly pending: number;
+  readonly retired: number;
+  readonly limits: {
+    readonly maxBytes: number;
+    readonly maxRecords: number;
+    readonly maxRecordBytes: number;
+    readonly retentionMs: number;
+  };
+}
+
+export interface SessionScanOptions {
+  readonly after?: number;
+  readonly maxRecords: number;
+  readonly maxBytes: number;
+}
+
+export interface SessionScanItem {
+  readonly rowid: number;
+  readonly bytes: number;
+  readonly record?: RecoveryRecord;
+}
+
+export interface SessionScanSummary {
+  readonly scannedRecords: number;
+  readonly scannedBytes: number;
+  readonly lastRowid: number | null;
+  readonly more: boolean;
+  readonly skipped: number;
+}
 
 const planColumns = "session_id, reference, identity, source_hash, checkpoint, checkpoint_hash, retired_at";
 type Row = Record<string, unknown>;
@@ -237,6 +273,126 @@ export class RecoveryStore {
   async verify(plan: RecoveryPlan): Promise<boolean> {
     const record = await this.get(plan.identity.sessionID, plan.reference);
     return record?.active === true && record.sourceHash === plan.sourceHash && record.checkpoint === plan.checkpoint;
+  }
+
+  /** 只读查询当前会话的归档用量与配置限额，不创建目录、不迁移、不清理，也不暴露其他会话。 */
+  async sessionUsage(sessionID: string): Promise<SessionUsage> {
+    if (this.closed) throw new Error("Recovery store is closed");
+    const limits = { maxBytes: this.maxBytes, maxRecords: this.maxRecords,
+      maxRecordBytes: this.maxRecordBytes, retentionMs: this.retentionMs };
+    const empty: SessionUsage = { records: 0, bytes: 0, active: 0, pending: 0, retired: 0, limits };
+    let db: DatabaseSync | undefined;
+    let ownConnection = false;
+    if (this.connection) {
+      db = await this.connection;
+    } else {
+      const path = await existingPrivateArchivePath(this.directory);
+      if (!path) return empty;
+      db = new DatabaseSync(path, { readOnly: true });
+      ownConnection = true;
+    }
+    try {
+      const recovery = db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'recovery'").get();
+      if (!recovery) return empty;
+      const totals = db.prepare(`SELECT COUNT(*) AS records, COALESCE(SUM(bytes), 0) AS bytes,
+        COALESCE(SUM(CASE WHEN retired_at IS NULL THEN 1 ELSE 0 END), 0) AS active,
+        COALESCE(SUM(CASE WHEN retired_at IS NOT NULL THEN 1 ELSE 0 END), 0) AS retired
+        FROM recovery WHERE session_id = ?`).get(sessionID) as Record<string, unknown>;
+      const pendingTable = db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'recovery_pending'").get();
+      const cutoff = Date.now() - this.pendingLeaseMs;
+      // 只读统计有效租约；不清理过期 pending 行，避免把仍有待提交记录的对象当成已提交。
+      const pending = pendingTable ? db.prepare(`SELECT COUNT(*) AS count FROM recovery r
+        WHERE r.session_id = ? AND r.retired_at IS NULL AND EXISTS (
+          SELECT 1 FROM recovery_pending p WHERE p.reference = r.reference AND p.created_at > ?
+        )`).get(sessionID, cutoff) as Record<string, unknown> : undefined;
+      return {
+        records: Number(totals.records ?? 0),
+        bytes: Number(totals.bytes ?? 0),
+        active: Number(totals.active ?? 0),
+        pending: Number(pending?.count ?? 0),
+        retired: Number(totals.retired ?? 0),
+        limits,
+      };
+    } finally {
+      if (ownConnection) db.close();
+    }
+  }
+
+  /**
+   * 仅扫描当前会话中已提交且活跃的归档，按 rowid 分页并限制读取条数与字节。
+   * 单条记录仍通过 decodeRecord 校验完整性、权限及会话身份；坏记录跳过。
+   * 未打开连接时走只读校验路径，避免 status/find 首次调用创建目录或触发隔离清扫。
+   */
+  async scanSession(
+    sessionID: string,
+    options: SessionScanOptions,
+    visit: (item: SessionScanItem) => boolean,
+  ): Promise<SessionScanSummary> {
+    if (!Number.isSafeInteger(options.maxRecords) || options.maxRecords < 1 ||
+        !Number.isSafeInteger(options.maxBytes) || options.maxBytes < 0 ||
+        (options.after !== undefined && (!Number.isSafeInteger(options.after) || options.after < 0))) {
+      throw new RangeError("Invalid recovery scan bounds");
+    }
+    if (this.closed) throw new Error("Recovery store is closed");
+    const empty: SessionScanSummary = { scannedRecords: 0, scannedBytes: 0, lastRowid: null, more: false, skipped: 0 };
+    if (this.connection) {
+      const db = await this.connection;
+      return this.scanSessionWith(db, this.payloads!, sessionID, options, visit);
+    }
+    const path = await existingPrivateArchivePath(this.directory);
+    if (!path) return empty;
+    const db = new DatabaseSync(path, { readOnly: true });
+    try {
+      return this.scanSessionWith(db, new RecoveryPayloads(path), sessionID, options, visit);
+    } finally {
+      db.close();
+    }
+  }
+
+  private scanSessionWith(
+    db: DatabaseSync,
+    payloads: RecoveryPayloads,
+    sessionID: string,
+    options: SessionScanOptions,
+    visit: (item: SessionScanItem) => boolean,
+  ): SessionScanSummary {
+    const columns = db.prepare("PRAGMA table_info(recovery)").all();
+    if (!columns.length) return { scannedRecords: 0, scannedBytes: 0, lastRowid: null, more: false, skipped: 0 };
+    const names = new Set(columns.map(column => String(column.name)));
+    const hasPending = Boolean(db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'recovery_pending'").get());
+    const retired = names.has("retired_at") ? "r.retired_at" : "NULL";
+    const external = names.has("external") ? "r.external" : "0";
+    const active = names.has("retired_at") ? "r.retired_at IS NULL" : "1 = 1";
+    const pending = hasPending ? "AND NOT EXISTS (SELECT 1 FROM recovery_pending p WHERE p.reference = r.reference)" : "";
+    const rows = db.prepare(`SELECT r.rowid AS rowid, r.session_id, r.reference, r.identity, r.source_hash,
+      r.checkpoint, r.checkpoint_hash, ${retired} AS retired_at, r.original, ${external} AS external, r.bytes
+      FROM recovery r
+      WHERE r.session_id = ? AND r.rowid > ? AND ${active} ${pending}
+      ORDER BY r.rowid LIMIT ?`).all(sessionID, options.after ?? -1, options.maxRecords + 1);
+    let scannedRecords = 0, scannedBytes = 0, skipped = 0;
+    let lastRowid: number | null = null;
+    for (const row of rows) {
+      if (scannedRecords >= options.maxRecords) break;
+      const rowid = Number(row.rowid);
+      if (!Number.isSafeInteger(rowid) || rowid < 0) { skipped++; continue; }
+      const rawBytes = Number(row.bytes);
+      if (!Number.isSafeInteger(rawBytes) || rawBytes < 0 || rawBytes > options.maxBytes) {
+        // 异常或超出单条预算的记录无法安全读取，按坏记录跳过并推进游标。
+        scannedRecords++;
+        lastRowid = rowid;
+        skipped++;
+        continue;
+      }
+      if (scannedRecords > 0 && scannedBytes + rawBytes > options.maxBytes) break;
+      let record: RecoveryRecord | undefined;
+      try { record = decodeRecord(row, payloads); } catch { record = undefined; }
+      scannedRecords++;
+      scannedBytes += rawBytes;
+      lastRowid = rowid;
+      if (!record) { skipped++; continue; }
+      if (!visit({ rowid, bytes: rawBytes, record })) break;
+    }
+    return { scannedRecords, scannedBytes, lastRowid, more: rows.length > scannedRecords, skipped };
   }
 
   /**

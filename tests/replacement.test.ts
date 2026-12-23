@@ -6,6 +6,15 @@ import { test, type TestContext } from "node:test"
 import type { Context } from "@opencode/plugin/promise/plugin"
 import type { SessionCompaction, SessionContext } from "@opencode/plugin/promise/session"
 import { readConfig } from "../src/config.ts"
+import {
+  hasOmittedCheckpoint,
+  isHistoricalCheckpoint,
+  isIngressCheckpoint,
+} from "../src/engine/checkpoint.ts"
+import type { Candidate } from "../src/engine/eligibility.ts"
+import { eligibleResult } from "../src/engine/eligibility.ts"
+import { reduce } from "../src/engine/reducer.ts"
+import { estimateTokens } from "../src/hooks/context.ts"
 import { pendingKey, replacementHooks } from "../src/hooks/replacement.ts"
 import type { Collector } from "../src/metrics/collector.ts"
 import { RecoveryStore } from "../src/recovery/store.ts"
@@ -288,4 +297,271 @@ test("迟到计划不能提交已被其他计划复用的归档，失败时全�
   assert.ok(f.measurements.some(value => value.event === "fallback" && value.operation === "replacement-window"))
   await f.store.releasePlan("plan-b")
   assert.equal((await f.store.get(sessionID, record.reference))?.active, false)
+})
+
+type MarkerKind = "normal" | "oversized" | "diagnostic"
+
+function readText(path: string, lines: number, width: number) {
+  return [`Read file ${path}, lines 1-${lines}`, ...Array.from({ length: lines }, (_, index) =>
+    `${index + 1}: ${"x".repeat(width)}`)].join("\n")
+}
+
+function readCandidate(id: string, text: string, path = `src/${id}.ts`): Candidate {
+  return {
+    identity: { sessionID, messageID: `msg_${id}`, partID: id, callID: id, tool: "read" },
+    tool: {
+      id, name: "read", type: "tool", time: { created: 0 },
+      state: {
+        status: "completed", input: { path }, metadata: { truncated: false },
+        content: [{ type: "text", text }],
+      },
+    },
+  }
+}
+
+function tapFixture(tests: number, failing: number) {
+  const lines = ["TAP version 13"]
+  for (let index = 0; index < tests; index++) {
+    const name = `case ${index}`
+    lines.push(`# Subtest: ${name}`)
+    if (index === failing) {
+      lines.push(`not ok ${index + 1} - ${name}`)
+      lines.push("  ---")
+      lines.push("  duration_ms: 0.1")
+      lines.push("  failureType: 'testCodeFailure'")
+      lines.push("  error: |")
+      lines.push("    Error: preserve this diagnostic")
+      lines.push("  ...")
+    } else {
+      lines.push(`ok ${index + 1} - ${name}`)
+      lines.push("  ---")
+      lines.push("  duration_ms: 0.1")
+      lines.push("  ...")
+    }
+  }
+  lines.push(`1..${tests}`)
+  lines.push(`# tests ${tests}`)
+  lines.push("# suites 0")
+  lines.push(`# pass ${tests - 1}`)
+  lines.push("# fail 1")
+  lines.push("# cancelled 0")
+  lines.push("# skipped 0")
+  lines.push("# todo 0")
+  lines.push("# duration_ms 1")
+  return lines.join("\n")
+}
+
+function markerCandidate(kind: MarkerKind): Candidate {
+  if (kind === "normal") return readCandidate("normal", readText("src/normal.ts", 180, 120))
+  if (kind === "oversized") {
+    const lines = Array.from({ length: 90 }, (_, index) => `${index + 1}: ${"record ".repeat(300)}`)
+    return readCandidate("oversized", ["Read file src/oversized.ts, lines 1-90", ...lines].join("\n"))
+  }
+  const source = tapFixture(12, 3)
+  return {
+    identity: { sessionID, messageID: "msg_report", partID: "report", callID: "report", tool: "shell" },
+    tool: {
+      id: "report", name: "shell", type: "tool", time: { created: 0 },
+      state: {
+        status: "completed", input: { command: "node --test --test-reporter=tap sample.mjs" },
+        metadata: { truncated: false, exit: 1, status: "completed" },
+        content: [{ type: "text", text: source }, { type: "text", text: "Exit code: 1" }],
+      },
+    },
+  } as unknown as Candidate
+}
+
+const markerCache = new Map<string, string>()
+
+function marker(kind: MarkerKind, scope: "historical" | "ingress"): string {
+  const key = `${kind}:${scope}`
+  const cached = markerCache.get(key)
+  if (cached) return cached
+  const cut = reduce(markerCandidate(kind), estimateTokens, kind === "diagnostic" ? 1 : 1_000, undefined, scope)
+  assert.ok(cut, `${kind}:${scope}`)
+  markerCache.set(key, cut.replacement)
+  return cut.replacement
+}
+
+function toolResultText(messages: SessionContext["messages"], callID: string): string | undefined {
+  for (const message of messages) {
+    if (message.role !== "tool") continue
+    for (const part of message.content) {
+      if (part.type !== "tool-result" || part.id !== callID || part.result.type !== "text" ||
+          typeof part.result.value !== "string") continue
+      return part.result.value
+    }
+  }
+  return undefined
+}
+
+async function floorFixture(t: TestContext, spec: {
+  compactSpans?: boolean
+  protectedToolRounds?: number
+  maxCutsPerCycle?: number
+  rounds: readonly { id: string; text: string; path?: string }[]
+}) {
+  const temp = await realpath(tmpdir())
+  const directory = await mkdtemp(join(temp, "live-compact-l1-floor-"))
+  const store = new RecoveryStore({ directory, maxBytes: 2_000_000 })
+  t.after(async () => {
+    await store.close()
+    await rm(directory, { recursive: true, force: true })
+  })
+  const messages: SessionContext["messages"] = [
+    { role: "user", id: "msg_requirement", content: [{ type: "text", text: "Keep this requirement exactly." }] },
+  ]
+  const historyEntries: unknown[] = []
+  for (const round of spec.rounds) {
+    const path = round.path ?? `src/${round.id}.ts`
+    const messageID = `msg_${round.id}`
+    messages.push(
+      { role: "assistant", id: messageID, content: [{ type: "tool-call", id: round.id, name: "read", input: { path } }] },
+      { role: "tool", content: [{ type: "tool-result", id: round.id, name: "read", result: { type: "text", value: round.text } }] },
+    )
+    historyEntries.push({
+      type: "assistant", id: messageID, model, agent: "build",
+      content: [{ type: "tool", id: round.id, name: "read", time: { created: 1, completed: 2 },
+        state: { status: "completed", input: { path }, metadata: { truncated: false },
+          content: [{ type: "text", text: round.text }] } }],
+    })
+  }
+  historyEntries.push({
+    type: "assistant", id: "msg_finished", model, agent: "build",
+    content: [{ type: "text", text: "The turn finished." }],
+    tokens: { input: 30_000, output: 10, reasoning: 0, cache: { read: 0, write: 0 } },
+  })
+  let history = historyEntries as unknown as History
+  const storage = new Map<string, unknown>()
+  const queued: string[] = []
+  const measurements: Parameters<Collector["report"]>[1][] = []
+  const ctx = {
+    agent: { get: async () => ({}) },
+    storage: {
+      get: async (key: string) => storage.get(key),
+      set: async (key: string, value: unknown) => { storage.set(key, value) },
+      remove: async (key: string) => { storage.delete(key) },
+    },
+    session: {
+      context: async () => history,
+      compact: async ({ id }: { id: string }) => { queued.push(id) },
+    },
+  } as unknown as Context
+  const metrics: Collector = { report: (_sessionID, measurement) => { measurements.push(measurement) }, flush: async () => {} }
+  const hooks = replacementHooks(ctx, readConfig({
+    compactSpans: spec.compactSpans ?? false,
+    protectedToolRounds: spec.protectedToolRounds ?? 1,
+    maxCutsPerCycle: spec.maxCutsPerCycle ?? 1,
+  }), store, metrics)
+  const request: SessionContext = {
+    sessionID, agent: "build" as SessionContext["agent"], model, system: [], tools: {}, options: {}, messages,
+  }
+  return {
+    hooks, store, request, messages, queued, measurements,
+    history: () => history,
+    appendHistory: (...entries: unknown[]) => { history = [...history, ...entries] as unknown as History },
+  }
+}
+
+test("入站与历史检查点标记清晰区分且共享防重复压缩保护", () => {
+  for (const kind of ["normal", "oversized", "diagnostic"] as const) {
+    const ingress = marker(kind, "ingress")
+    const historical = marker(kind, "historical")
+    assert.match(ingress, /\[Live Compact omitted .* inbound /, kind)
+    assert.match(historical, /\[Live Compact omitted .* historical /, kind)
+    assert.ok(hasOmittedCheckpoint(ingress), kind)
+    assert.ok(hasOmittedCheckpoint(historical), kind)
+    assert.equal(isIngressCheckpoint(ingress), true, `${kind} 入站标记应被识别`)
+    assert.equal(isHistoricalCheckpoint(ingress), false, `${kind} 入站标记不得推进 L2 floor`)
+    assert.equal(isHistoricalCheckpoint(historical), true, `${kind} 历史标记应推进 L2 floor`)
+    assert.equal(isIngressCheckpoint(historical), false, `${kind} 历史标记不得视为入站`)
+    // 旧版无 inbound 的 L1 文案仍识别为入站，且不会推进 L2 floor。
+    const legacy = ingress.replace(" inbound ", " ")
+    assert.equal(isIngressCheckpoint(legacy), true, `${kind} 旧入站文案`)
+    assert.equal(isHistoricalCheckpoint(legacy), false, `${kind} 旧入站文案不得推进 floor`)
+    // L1 与 L2 检查点自身都不能被再次压缩。
+    assert.equal(eligibleResult(readCandidate("blocked-ingress", ingress)), undefined, kind)
+    assert.equal(eligibleResult(readCandidate("blocked-historical", historical)), undefined, kind)
+  }
+})
+
+test("L1 入站检查点不推进 L2 floor：普通、超长与诊断标记前的结果仍可压缩", async (t) => {
+  for (const kind of ["normal", "oversized", "diagnostic"] as const) await t.test(kind, async (t) => {
+    const oldText = readText("src/old.ts", 180, 120)
+    const ingress = marker(kind, "ingress")
+    const f = await floorFixture(t, {
+      compactSpans: false, protectedToolRounds: 1, maxCutsPerCycle: 1,
+      rounds: [
+        { id: "call_old", text: oldText, path: "src/old.ts" },
+        { id: "call_l1", text: ingress, path: "src/l1.ts" },
+      ],
+    })
+    f.hooks.context(f.request)
+    await f.hooks.idle({ sessionID, background: [] })
+    assert.equal(f.queued.length, 1, kind)
+    const decision = f.measurements.findLast(value => value.event === "planning")
+    assert.ok(decision?.event === "planning")
+    assert.equal(decision.reason, "admitted", kind)
+    assert.equal(decision.strategy, "individual", kind)
+    const records = await f.store.list(sessionID)
+    assert.equal(records.length, 1, kind)
+    assert.equal(records[0]?.identity.callID, "call_old", kind)
+    assert.equal((await f.store.get(sessionID, records[0]!.reference))?.original, oldText, kind)
+
+    f.appendHistory({ id: f.queued[0]!, type: "compaction", status: "running" })
+    const event = { ...f.request } as SessionCompaction
+    await f.hooks.compaction(event)
+    assert.equal(event.result?.metadata?.liveCompact, "replacement-v1", kind)
+    const output = event.result!.native!.messages as SessionContext["messages"]
+    const oldAfter = toolResultText(output, "call_old")
+    assert.ok(oldAfter && oldAfter.includes("[Live Compact omitted ") && oldAfter.includes("historical"), kind)
+    assert.equal(toolResultText(output, "call_l1"), ingress, `${kind}: L1 结果必须保持原样`)
+  })
+})
+
+test("历史 L2 标记（普通、超长与诊断）仍推进 floor 并阻止更早结果被压缩", async (t) => {
+  for (const kind of ["normal", "oversized", "diagnostic"] as const) await t.test(kind, async (t) => {
+    const oldText = readText("src/old.ts", 180, 120)
+    const historical = marker(kind, "historical")
+    const f = await floorFixture(t, {
+      compactSpans: false, protectedToolRounds: 1, maxCutsPerCycle: 1,
+      rounds: [
+        { id: "call_old", text: oldText, path: "src/old.ts" },
+        { id: "call_boundary", text: historical, path: "src/boundary.ts" },
+      ],
+    })
+    f.hooks.context(f.request)
+    await f.hooks.idle({ sessionID, background: [] })
+    assert.equal(f.queued.length, 0, kind)
+    const decision = f.measurements.findLast(value => value.event === "planning")
+    assert.ok(decision?.event === "planning")
+    assert.equal(decision.reason, "no-eligible-history", kind)
+    assert.equal(decision.counts?.beforeCheckpoint, 1, kind)
+    assert.equal((await f.store.list(sessionID)).length, 0, kind)
+  })
+})
+
+test("L1 入站检查点不被跨片段合并：两侧短结果不能组成整段归档", async (t) => {
+  for (const kind of ["normal", "oversized", "diagnostic"] as const) await t.test(kind, async (t) => {
+    const before = readText("src/before.ts", 24, 100)
+    const after = readText("src/after.ts", 24, 100)
+    assert.ok(estimateTokens(before) < 1_000 && estimateTokens(after) < 1_000)
+    assert.ok(estimateTokens(before) + estimateTokens(after) >= 1_000)
+    const f = await floorFixture(t, {
+      compactSpans: true, protectedToolRounds: 0, maxCutsPerCycle: 3,
+      rounds: [
+        { id: "call_before", text: before, path: "src/before.ts" },
+        { id: "call_l1", text: marker(kind, "ingress"), path: "src/l1.ts" },
+        { id: "call_after", text: after, path: "src/after.ts" },
+      ],
+    })
+    f.hooks.context(f.request)
+    await f.hooks.idle({ sessionID, background: [] })
+    assert.equal(f.queued.length, 0, kind)
+    const decision = f.measurements.findLast(value => value.event === "planning")
+    assert.ok(decision?.event === "planning")
+    assert.equal(decision.reason, "insufficient-savings", kind)
+    assert.equal(decision.counts?.eligible, 2, `${kind}: L1 前后的既有结果都应进入候选`)
+    assert.equal((await f.store.list(sessionID)).length, 0, kind)
+  })
 })

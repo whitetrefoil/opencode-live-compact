@@ -23,6 +23,9 @@ export function readConfig(options: Readonly<Record<string, unknown>>) {
   return {
     minimumContextTokens: integer("minimumContextTokens", 20_000, 1, 2_000_000),
     minimumSourceTokens: integer("minimumSourceTokens", 1_000, 1, 100_000),
+    // 可选 L1 入站改写默认关闭；门槛为正整数估算 token，非法值回退默认值。
+    ingress: options.ingress === true,
+    ingressMinimumTokens: integer("ingressMinimumTokens", 8_000, 1, 2_000_000),
     protectedToolRounds: integer("protectedToolRounds", 3, 0, 100),
     maxCutsPerCycle: integer("maxCutsPerCycle", 3, 1, 20),
     // 未设置时不限制缓存重建后缀与净省 tokens 的比例，保持旧行为兼容。

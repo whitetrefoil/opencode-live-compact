@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto"
 import type { Context } from "@opencode/plugin/promise/plugin"
 import type { SessionCompaction, SessionContext, SessionIdle } from "@opencode/plugin/promise/session"
 import type { Config } from "../config.ts"
+import { isHistoricalCheckpoint } from "../engine/checkpoint.ts"
 import { eligibleResult, replaceToolText, matchingExitNotice } from "../engine/eligibility.ts"
 import { reportCommand } from "../engine/shell-report.ts"
 import type { EligibleResult } from "../engine/eligibility.ts"
@@ -149,10 +150,11 @@ export function replacementHooks(ctx: Context, config: Config, store: RecoverySt
       const rounds = [...carry, ...completedRounds(history, sessionID)]
       const prose = [...recoverRounds([prior?.liveCompactProse], sessionID, visible).flat(),
         ...completedProse(history, sessionID, turn.id)]
+      // 仅历史 L2 省略标记与 span 检查点推进 floor；L1 入站标记不能阻断更早结果。
       const floor = Math.max(
         request.messages.findLastIndex(message => message.role === "assistant" &&
           message.content.some(part => part.type === "text" && isSpanCheckpoint(part.text))),
-        ...Array.from(visible.values(), item => isSpanCheckpoint(item.text) || item.text.includes("[Live Compact omitted ") ? item.index : -1),
+        ...Array.from(visible.values(), item => isSpanCheckpoint(item.text) || isHistoricalCheckpoint(item.text) ? item.index : -1),
       )
       const counts = { protected: config.protectedToolRounds ? rounds.slice(-config.protectedToolRounds).flat().length : 0,
         beforeCheckpoint: 0, changed: 0, unsupported: 0, eligible: 0,

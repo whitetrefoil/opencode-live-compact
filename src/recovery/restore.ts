@@ -36,7 +36,7 @@ function isCodePointBoundary(text: string, index: number) {
   return !(before >= 0xd800 && before <= 0xdbff && after >= 0xdc00 && after <= 0xdfff);
 }
 
-function findLiteral(original: string, offset: number, query: string) {
+export function findLiteral(original: string, offset: number, query: string) {
   let startUnit = 0;
   let codePoints = 0;
   while (startUnit < original.length && codePoints < offset) {

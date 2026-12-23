@@ -39,6 +39,7 @@ function Is-Private($acl) {
 $directory = [System.IO.DirectoryInfo]::new($path)
 $acl = Read-OwnedAcl $directory
 if (-not $acl.AreAccessRulesProtected -or -not (Is-Private $acl)) {
+  if ($env:OPENCODE_LIVE_COMPACT_READONLY -eq '1') { throw 'Existing archive directory is not private' }
   if ($directory.GetFileSystemInfos().Length -ne 0) { throw 'Existing archive directory is not private' }
   $acl = [System.Security.AccessControl.DirectorySecurity]::new()
   $acl.SetOwner($user)
@@ -64,11 +65,25 @@ while ($pending.Count -gt 0) {
 }
 `;
 
-export async function privateArchivePath(base: string): Promise<string> {
+async function archivePath(base: string, readOnly: boolean): Promise<string | undefined> {
   const root = resolve(base);
-  await mkdir(root, { recursive: true, mode: 0o700 });
-  const directory = join(await realpath(root), "recovery-v1");
-  await mkdir(directory, { recursive: true, mode: 0o700 });
+  let directory: string;
+  if (!readOnly) {
+    await mkdir(root, { recursive: true, mode: 0o700 });
+    directory = join(await realpath(root), "recovery-v1");
+    await mkdir(directory, { recursive: true, mode: 0o700 });
+  } else {
+    let realRoot: string;
+    try { realRoot = await realpath(root); } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+      throw error;
+    }
+    directory = join(realRoot, "recovery-v1");
+    try { await lstat(directory); } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+      throw error;
+    }
+  }
   const directoryStat = await lstat(directory);
   const uid = process.getuid?.();
   if (!directoryStat.isDirectory() || (uid !== undefined && (directoryStat.uid !== uid || (directoryStat.mode & 0o077) !== 0))) {
@@ -93,9 +108,14 @@ export async function privateArchivePath(base: string): Promise<string> {
       }
     }
   };
+  let hasDatabase = false;
   for (const entry of await readdir(directory)) {
     const path = join(directory, entry);
-    if (archiveFiles.has(entry)) { await check(path, false); continue; }
+    if (archiveFiles.has(entry)) {
+      await check(path, false);
+      if (entry === filename) hasDatabase = true;
+      continue;
+    }
     if (entry === "sessions") {
       await check(path, true);
       await checkPayloadTree(path);
@@ -118,13 +138,15 @@ export async function privateArchivePath(base: string): Promise<string> {
     const windowsRoot = process.env.SystemRoot ?? "C:\\Windows";
     await runFile(join(windowsRoot, "System32", "WindowsPowerShell", "v1.0", "powershell.exe"),
       ["-NoProfile", "-NonInteractive", "-Command", secureWindowsDirectory], {
-        env: { SystemRoot: windowsRoot, OPENCODE_LIVE_COMPACT_ACL_DIR: directory },
+        env: { SystemRoot: windowsRoot, OPENCODE_LIVE_COMPACT_ACL_DIR: directory,
+          ...(readOnly && { OPENCODE_LIVE_COMPACT_READONLY: "1" }) },
         timeout: 5_000,
         windowsHide: true,
       });
   }
 
   const path = join(directory, filename);
+  if (readOnly) return hasDatabase ? path : undefined;
   try {
     const file = await open(path, "wx", 0o600);
     await file.close();
@@ -132,4 +154,13 @@ export async function privateArchivePath(base: string): Promise<string> {
     if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
   }
   return path;
+}
+
+export async function privateArchivePath(base: string): Promise<string> {
+  return (await archivePath(base, false))!;
+}
+
+/** 只读校验已存在的归档路径；不创建目录、不修改权限或 ACL，缺少主数据库时返回 undefined。 */
+export async function existingPrivateArchivePath(base: string): Promise<string | undefined> {
+  return archivePath(base, true);
 }

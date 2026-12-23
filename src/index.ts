@@ -1,9 +1,11 @@
 import { Plugin } from "@opencode/plugin"
 import { readConfig } from "./config.ts"
+import { registerIngress } from "./hooks/ingress.ts"
 import { replacementHooks } from "./hooks/replacement.ts"
 import { watchSessionEvents } from "./hooks/session.ts"
 import { createCollector } from "./metrics/collector.ts"
 import { maxRecallCodePoints, maxRecallQueryCodePoints, restore } from "./recovery/restore.ts"
+import { defaultFindMatches, findArchives, maxFindCallIDCodePoints, maxFindMatches } from "./recovery/search.ts"
 import { RecoveryStore } from "./recovery/store.ts"
 
 export default Plugin.define({
@@ -32,10 +34,14 @@ export default Plugin.define({
       registrations.push(await ctx.tool.transform((editor) => {
         editor.add({
           name: "live_compact_status",
-          description: "Check this session's latest Live Compact planning or failure reason. Contains no conversation content.",
+          description: "Check this session's latest Live Compact planning or failure reason and session archive usage. Contains no conversation content.",
           options: { codemode: false },
           input: { type: "object", properties: {}, additionalProperties: false },
-          execute: async (_input, { sessionID }) => ({ content: JSON.stringify(metrics.status(sessionID)) }),
+          execute: async (_input, { sessionID }) => {
+            let archive: Awaited<ReturnType<RecoveryStore["sessionUsage"]>> | { unavailable: true }
+            try { archive = await store.sessionUsage(sessionID) } catch { archive = { unavailable: true } }
+            return { content: JSON.stringify({ ...metrics.status(sessionID), archive }) }
+          },
         })
         editor.add({
           name: "live_compact_recall",
@@ -60,7 +66,33 @@ export default Plugin.define({
             return { content: JSON.stringify(result) }
           },
         })
+        editor.add({
+          name: "live_compact_find",
+          description: "Locate archived Live Compact references in this session by exact literal query or exact tool callID. Returns only reference locations and offsets for live_compact_recall, never archived text, arguments or reasoning.",
+          options: { codemode: false },
+          input: {
+            type: "object",
+            properties: {
+              query: { type: "string", minLength: 1, maxLength: maxRecallQueryCodePoints,
+                description: "Case-sensitive literal text to locate in archived content." },
+              callID: { type: "string", minLength: 1, maxLength: maxFindCallIDCodePoints,
+                description: "Exact tool call ID to locate in archived tool results." },
+              cursor: { type: "string", pattern: "^(0|[1-9][0-9]{0,15})$",
+                description: "Opaque continuation cursor returned by an earlier incomplete search." },
+              limit: { type: "integer", minimum: 1, maximum: maxFindMatches,
+                description: `Maximum matches to return; defaults to ${defaultFindMatches}.` },
+            },
+            additionalProperties: false,
+          },
+          execute: async (input, { sessionID }) => {
+            const result = await findArchives(store, sessionID, input as Parameters<typeof findArchives>[2])
+            metrics.report(sessionID, { event: "search", success: result.status === "ok" })
+            return { content: JSON.stringify(result) }
+          },
+        })
       }))
+      const ingress = await registerIngress(ctx, config, store, metrics)
+      if (ingress) registrations.push(ingress)
       await ctx.tool.reload()
       registrations.push(await ctx.session.hook("context", replacement.context))
     } catch {

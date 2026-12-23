@@ -9,13 +9,97 @@ type Measurement =
       alternatives?: { individual: PlanningDiagnostics; spans: PlanningDiagnostics } }
   | { event: "context"; messageCount: number; durationMs: number }
   | { event: "recall"; success: boolean }
+  | { event: "search"; success: boolean }
+  | { event: "ingress"; estimatedSavedTokens: number }
   | { event: "fallback"; operation: string }
+
+/** 当前插件实例内按会话累计的统计；只含计数与估算值，不保存会话内容。 */
+export interface CollectorTotals {
+  /** 实际应用的压缩批次数；排除 dryRun、仅规划与 context。 */
+  batches: number
+  /** 实际压缩条目数，累加 replacement 的 count。 */
+  count: number
+  /** L2 实际压缩的估算净省 token。 */
+  estimatedSavedTokens: number
+  /** L2 实际压缩的估算缓存重建后缀 token，不含 L1 入站估省。 */
+  estimatedCacheSuffixTokens: number
+  /** L2 与 L1 合计估算节省 token。 */
+  totalEstimatedSavedTokens: number
+  /** L1 入站改写次数。 */
+  ingressCount: number
+  /** L1 入站改写的估算节省 token。 */
+  ingressEstimatedSavedTokens: number
+  recallSuccess: number
+  recallFailure: number
+  searchSuccess: number
+  searchFailure: number
+  /** 跳过原因分布；只记录原因标识，不含会话内容。 */
+  skipReasons: Record<string, number>
+}
+
+const emptyTotals = (): CollectorTotals => ({
+  batches: 0, count: 0, estimatedSavedTokens: 0, estimatedCacheSuffixTokens: 0, totalEstimatedSavedTokens: 0,
+  ingressCount: 0, ingressEstimatedSavedTokens: 0,
+  recallSuccess: 0, recallFailure: 0, searchSuccess: 0, searchFailure: 0,
+  skipReasons: {},
+})
+
+const cloneTotals = (totals: CollectorTotals): CollectorTotals => ({ ...totals, skipReasons: { ...totals.skipReasons } })
+
+function accumulate(totals: CollectorTotals, measurement: Measurement) {
+  switch (measurement.event) {
+    case "replacement":
+      // 只累计真正应用的压缩批次；dryRun 事件不计入。
+      if (measurement.dryRun) return
+      totals.batches++
+      totals.count += measurement.count
+      if (Number.isFinite(measurement.estimatedSavedTokens) && measurement.estimatedSavedTokens > 0) {
+        totals.estimatedSavedTokens += measurement.estimatedSavedTokens
+        totals.totalEstimatedSavedTokens += measurement.estimatedSavedTokens
+      }
+      if (Number.isFinite(measurement.estimatedCacheSuffixTokens) && measurement.estimatedCacheSuffixTokens > 0) {
+        totals.estimatedCacheSuffixTokens += measurement.estimatedCacheSuffixTokens
+      }
+      return
+    case "planning":
+      // admitted 表示成功决策，不属于跳过原因。
+      if (measurement.reason !== "admitted") {
+        totals.skipReasons[measurement.reason] = (totals.skipReasons[measurement.reason] ?? 0) + 1
+      }
+      return
+    case "recall":
+      if (measurement.success) totals.recallSuccess++
+      else totals.recallFailure++
+      return
+    case "search":
+      if (measurement.success) totals.searchSuccess++
+      else totals.searchFailure++
+      return
+    case "ingress":
+      // L1 单列次数与估省，并计入总估省；不计入 L2 的缓存重建后缀。
+      totals.ingressCount++
+      if (Number.isFinite(measurement.estimatedSavedTokens) && measurement.estimatedSavedTokens > 0) {
+        totals.ingressEstimatedSavedTokens += measurement.estimatedSavedTokens
+        totals.totalEstimatedSavedTokens += measurement.estimatedSavedTokens
+      }
+      return
+    case "cut":
+    case "context":
+    case "fallback":
+      return
+  }
+}
 
 export function createCollector(config: Config) {
   let pending = Promise.resolve()
   const states = new Map<string, { last: Measurement; planning?: Measurement; warning?: Measurement }>()
+  const totals = new Map<string, CollectorTotals>()
   const emitted = new Map<string, string>()
-  const status = (sessionID: string) => states.get(sessionID) ?? { state: "waiting-for-completed-turn" }
+  const status = (sessionID: string) => {
+    const snapshot = cloneTotals(totals.get(sessionID) ?? emptyTotals())
+    const state = states.get(sessionID)
+    return state ? { ...state, totals: snapshot } : { state: "waiting-for-completed-turn", totals: snapshot }
+  }
 
   const report = (sessionID: string, measurement: Measurement) => {
     if (measurement.event !== "context") {
@@ -23,7 +107,15 @@ export function createCollector(config: Config) {
       states.set(sessionID, { ...previous, last: measurement,
         ...(measurement.event === "planning" ? { planning: measurement } : {}),
         ...(measurement.event === "fallback" ? { warning: measurement } : {}) })
-      if (states.size > 128) { const oldest = states.keys().next().value!; states.delete(oldest); emitted.delete(oldest) }
+      const sessionTotals = totals.get(sessionID) ?? emptyTotals()
+      accumulate(sessionTotals, measurement)
+      totals.set(sessionID, sessionTotals)
+      if (states.size > 128) {
+        const oldest = states.keys().next().value!
+        states.delete(oldest)
+        emitted.delete(oldest)
+        totals.delete(oldest)
+      }
     }
     if (!config.diagnostics) {
       const reason = measurement.event === "planning" ? measurement.reason
