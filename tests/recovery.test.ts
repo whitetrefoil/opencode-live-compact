@@ -347,3 +347,20 @@ test("expiry tombstones are bounded independently of active backup protection", 
   assert.deepEqual(await store.recall("session-a", plan("retired-0").reference), { status: "unavailable", reason: "missing" })
   assert.deepEqual(await store.recall("session-a", plan("retired-3").reference), { status: "unavailable", reason: "expired" })
 })
+
+test("受控字面检索经原会话存储校验并返回匹配与无匹配", async t => {
+  const { create } = await archive(t);
+  const store = create();
+  const item = plan("searchable", "alpha🙂beta gamma beta");
+  assert.equal(await store.preserve(item), true);
+  const found = await restore(store, "session-a", item.reference, 0, 8, "beta");
+  assert.ok(found.status === "ok" && "query" in found);
+  assert.equal(found.matchOffset, 6);
+  assert.equal(found.text, "beta gam");
+  assert.equal(found.nextQueryOffset, 10);
+  const next = await restore(store, "session-a", item.reference, found.nextQueryOffset, 8, "beta");
+  assert.ok(next.status === "ok" && "query" in next);
+  assert.equal(next.matchOffset, 17);
+  assert.deepEqual(await restore(store, "session-b", item.reference, 0, 8, "beta"),
+    { status: "unavailable", reason: "missing", action: "Re-read the original source or rerun the relevant tool; do not infer omitted details." });
+});

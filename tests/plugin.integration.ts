@@ -77,6 +77,9 @@ function writeCompletion(response: ServerResponse, request: ChatRequest, sequenc
 
 const readID = (stage: number, index: number) => `call_lc_read_${stage}_${index}`;
 const recallID = (stage: number) => `call_lc_recall_${stage}`;
+// 独立检索阶段避开 shell 用例的 22/23 与 24/25 分配。
+const recallSearchStage = 26;
+const recallSearchNextID = (stage: number) => `${recallID(stage)}_next`;
 const reasoningText = (id: string) => `Inspect ${id} before continuing the offline fixture. Preserve this reasoning exactly. 🔍`;
 const archiveMarker = /\[Live Compact omitted .* reference (lc1_[0-9a-f]{32}) and offset (\d+) /;
 // A roomy fixture model makes any accidental near-capacity trigger observable.
@@ -142,6 +145,18 @@ async function scriptedProvider(span = false, reads = 5, reasoning = false) {
       if ((stage === 5 || stage === 8) && !result(request, recallID(stage))) {
         assert.ok(previousReference);
         call = { id: recallID(stage), name: "live_compact_recall", input: { reference: previousReference, limit: 25 } };
+      }
+      if (stage === recallSearchStage && !result(request, recallID(stage))) {
+        assert.ok(previousReference);
+        call = { id: recallID(stage), name: "live_compact_recall", input: {
+          reference: previousReference, offset: 0, limit: 64, query: "original 0:0 🔍" } };
+      } else if (stage === recallSearchStage && !result(request, recallSearchNextID(stage))) {
+        assert.ok(previousReference);
+        const found = JSON.parse(contentText(result(request, recallID(stage))) ?? "null");
+        assert.equal(found.status, "ok");
+        assert.equal(typeof found.nextQueryOffset, "number");
+        call = { id: recallSearchNextID(stage), name: "live_compact_recall", input: {
+          reference: previousReference, offset: found.nextQueryOffset, limit: 64, query: "original 0:0 🔍" } };
       }
       if (stage === 6 && !call) {
         response.writeHead(422, { "Content-Type": "application/json" });
@@ -408,6 +423,21 @@ test("stock OpenCode applies completed-turn cuts, recalls originals and resumes 
     assert.equal(status.planning.event, "planning");
     assert.equal(typeof status.planning.reason, "string");
     assert.ok(!JSON.stringify(status).includes("Paragraph 0:"), "status must not expose transcript content");
+
+    const searchRequests = await run(recallSearchStage);
+    assert.equal(searchRequests.length, 3);
+    const search = JSON.parse(contentText(result(searchRequests.at(-1)!, recallID(recallSearchStage))) ?? "null");
+    assert.equal(search.status, "ok");
+    assert.equal(search.reference, cut.checkpoint.match(archiveMarker)?.[1]);
+    assert.equal(search.query, "original 0:0 🔍");
+    assert.equal(search.offset, search.matchOffset);
+    assert.ok(search.text.startsWith("original 0:0 🔍"));
+    assert.ok(search.nextQueryOffset > search.matchOffset);
+    const nextSearch = JSON.parse(contentText(result(searchRequests.at(-1)!, recallSearchNextID(recallSearchStage))) ?? "null");
+    assert.equal(nextSearch.status, "no_match");
+    assert.equal(nextSearch.reference, search.reference);
+    assert.equal(nextSearch.query, search.query);
+    assert.equal(nextSearch.offset, search.nextQueryOffset);
   } catch (error) {
     const details = [];
     for (const file of await readdir(profile).catch(() => [] as string[])) {

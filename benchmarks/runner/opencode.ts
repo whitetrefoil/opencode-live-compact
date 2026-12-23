@@ -12,10 +12,18 @@ import type { OpenCodeClient } from "@opencode/client";
 const inherited = ["PATH", "SystemRoot", "WINDIR", "COMSPEC", "PATHEXT", "TMP", "TEMP", "LANG", "LC_ALL", "TERM"];
 
 // 只接受经过验证的宿主版本，避免基准与实际记录版本漂移。
+export const openCodeCliPackage = "@opencode/cli";
 export const openCodeVersions = ["2.2.6", "2.6.7"] as const;
 export type OpenCodeVersion = (typeof openCodeVersions)[number];
 export function isSupportedOpenCodeVersion(version: string): version is OpenCodeVersion {
   return (openCodeVersions as readonly string[]).includes(version);
+}
+export function parseOpenCodeVersionOutput(output: string): string | undefined {
+  const match = /^(?:opencode\s+)?v?([0-9]+\.[0-9]+\.[0-9]+(?:[-+][0-9A-Za-z.-]+)?)$/.exec(output.trim());
+  return match?.[1];
+}
+export function assertOpenCodeVersion(actual: string, expected: string, label = "OpenCode"): void {
+  if (actual !== expected) throw new Error(`${label} version mismatch: expected ${expected}, found ${actual}`);
 }
 
 export function commandEnvironment(): NodeJS.ProcessEnv {
@@ -49,8 +57,11 @@ export async function startOpenCode(options: {
   signal?: AbortSignal;
   offline?: boolean;
   toolPaths?: string[];
+  /** 显式指定期望版本时，真实宿主 server.info 必须完全一致。 */
+  version?: string;
 }) {
   const { directory, profile, signal } = options;
+  const expectedVersion = options.version ?? process.env.OPENCODE_EXPECTED_VERSION;
   signal?.throwIfAborted();
   // 宿主 HOME、XDG 与临时目录全部收进隔离 profile，避免读写用户配置或服务。
   await mkdir(profile, { recursive: true, mode: 0o700 });
@@ -107,6 +118,7 @@ export async function startOpenCode(options: {
         if (!isSupportedOpenCodeVersion(info.version)) {
           throw new Error(`OpenCode ${openCodeVersions.join(" or ")} is required. Found ${info.version}`);
         }
+        if (expectedVersion !== undefined) assertOpenCodeVersion(info.version, expectedVersion);
         return { client, close, version: info.version };
       }
       await delay(150, undefined, { signal });

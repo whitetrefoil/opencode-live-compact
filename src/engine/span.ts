@@ -5,7 +5,7 @@ import type { PreserveInput, RecoveryRecord } from "../recovery/store.ts"
 import type { EligibleResult } from "./eligibility.ts"
 import { canRewriteToolResult, eligibleResult, visibleToolText, replaceToolText, matchingExitNotice } from "./eligibility.ts"
 import type { Candidate, PlannerOptions } from "./planner.ts"
-import { recordPlanEvaluation, scorePlan } from "./planner.ts"
+import { recordPlanEvaluation, scorePlan, withinCacheRebuildBudget } from "./planner.ts"
 import { spanMarker, isSpanCheckpoint } from "./checkpoint.ts"
 export { spanMarker, isSpanCheckpoint } from "./checkpoint.ts"
 
@@ -93,22 +93,39 @@ function units(messages: readonly Message[], selectedMessageIDs: ReadonlySet<str
   return eligible
 }
 
+const excerptLimit = 120
+const readHeaderPattern = /^(Read (?:file|directory) )(.+)(, (?:lines|entries) \d+-\d+)$/
+
 function excerpt(text: string) {
   const points: string[] = []
   for (const point of text) {
-    if (points.length === 120) return JSON.stringify(points.join("") + "…")
+    if (points.length === excerptLimit) return JSON.stringify(points.join("") + "…")
     points.push(point)
   }
   return JSON.stringify(points.join(""))
 }
 
+/** 长路径仍限制在原有摘要长度内，但必须保留完整的读取坐标后缀。 */
+function headerExcerpt(header: string) {
+  const match = readHeaderPattern.exec(header)
+  if (!match) return excerpt(header)
+  const [, prefix, path, suffix] = match
+  if (!prefix || !path || !suffix) return excerpt(header)
+  const maximum = excerptLimit - [...prefix].length - [...suffix].length
+  const points = [...path]
+  if (points.length <= maximum) return JSON.stringify(header)
+  return JSON.stringify(prefix + points.slice(0, Math.max(0, maximum - 1)).join("") + "…" + suffix)
+}
+
 function checkpointEntry(result: EligibleResult) {
   if (result.report) return result.report.text
-  const description = result.header ? excerpt(result.header) :
+  const description = result.header ? headerExcerpt(result.header) :
     result.observation ?? `Tool output with ${result.entries.length} ${result.unit}.`
   const first = result.entries[0], last = result.entries.at(-1)
   const edges = [first, ...(last === first ? [] : [last])].filter((line): line is string => !!line)
-  return `${description}${edges.length ? " Excerpts: " + edges.map(excerpt).join(" … ") : ""}`
+  // 截断提示必须原样保留，避免片段替换后丢失继续读取坐标或截断事实。
+  const trailer = result.trailer.length ? "\n" + result.trailer.join("\n") : ""
+  return `${description}${edges.length ? " Excerpts: " + edges.map(excerpt).join(" … ") : ""}${trailer}`
 }
 
 const checkpointHeading = (reference: string) =>
@@ -141,11 +158,14 @@ export function planSpans(sessionID: string, messages: readonly Message[], avail
       matched++
       const entry = checkpointEntry(result)
       const rendered = checkpointHeading(placeholderReference) + "\n" + entry
+      const characters = [...rendered].length
+      // 关键信息放不下时跳过该条目，不截断坐标或截断提示，也不放宽检查点预算。
+      if (characters > checkpointBudget) return []
       const sourceTokens = options.estimateTokens(target.text)
       const saved = sourceTokens - options.estimateTokens(rendered)
       if (!Number.isFinite(sourceTokens) || sourceTokens <= 0 ||
           !smallerText(target.text, rendered) || !Number.isFinite(saved) || saved <= 0) return []
-      return [{ target, entry, sourceTokens, saved, characters: [...rendered].length }]
+      return [{ target, entry, sourceTokens, saved, characters }]
     })
     // 每个并行结果都必须匹配到通过资格校验的候选，否则未匹配的原文仍会被整段归档。
     return group.targets.length > 0 && matched === group.targets.length ? [{ ...group, entries }] : []
@@ -193,9 +213,13 @@ export function planSpans(sessionID: string, messages: readonly Message[], avail
         const prior = later[last + 1]![size - 1]!
         const totalSaved = prior.saved + interval.saved
         const selected: Selection = { interval, next: prior.head }
-        const score = scorePlan(totalSaved, Math.max(0, interval.suffix - prior.saved))
+        const suffix = Math.max(0, interval.suffix - prior.saved)
+        const score = scorePlan(totalSaved, suffix)
         recordPlanEvaluation(options)
-        if (score > bestScore) { bestScore = score; best = selected }
+        if (score > bestScore && withinCacheRebuildBudget(totalSaved, suffix, options.maxCacheRebuildRatio)) {
+          bestScore = score
+          best = selected
+        }
         if (totalSaved > later[first]![size]!.saved) later[first]![size] = { head: selected, saved: totalSaved }
       }
     }

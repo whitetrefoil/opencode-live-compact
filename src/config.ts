@@ -12,6 +12,10 @@ export function readConfig(options: Readonly<Record<string, unknown>>) {
     const value = options[name]
     return typeof value === "string" && isAbsolute(value) ? value : undefined
   }
+  const ratio = (name: string) => {
+    const value = options[name]
+    return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : undefined
+  }
   const platformStateRoot = process.platform === "win32"
     ? process.env.LOCALAPPDATA ?? join(homedir(), "AppData", "Local")
     : join(homedir(), ".local", "state")
@@ -21,6 +25,8 @@ export function readConfig(options: Readonly<Record<string, unknown>>) {
     minimumSourceTokens: integer("minimumSourceTokens", 1_000, 1, 100_000),
     protectedToolRounds: integer("protectedToolRounds", 3, 0, 100),
     maxCutsPerCycle: integer("maxCutsPerCycle", 3, 1, 20),
+    // 未设置时不限制缓存重建后缀与净省 tokens 的比例，保持旧行为兼容。
+    maxCacheRebuildRatio: ratio("maxCacheRebuildRatio"),
     archiveDirectory: absolute("archiveDirectory") ?? join(stateRoot, "opencode-live-compact"),
     archiveMaxBytes: integer("archiveMaxBytes", 256 * 1024 * 1024, 1024, 1024 * 1024 * 1024),
     archiveMaxRecords: integer("archiveMaxRecords", 4096, 1, 65_536),

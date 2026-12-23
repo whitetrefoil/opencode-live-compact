@@ -3,7 +3,7 @@ import { readConfig } from "./config.ts"
 import { replacementHooks } from "./hooks/replacement.ts"
 import { watchSessionEvents } from "./hooks/session.ts"
 import { createCollector } from "./metrics/collector.ts"
-import { maxRecallCodePoints, restore } from "./recovery/restore.ts"
+import { maxRecallCodePoints, maxRecallQueryCodePoints, restore } from "./recovery/restore.ts"
 import { RecoveryStore } from "./recovery/store.ts"
 
 export default Plugin.define({
@@ -39,7 +39,7 @@ export default Plugin.define({
         })
         editor.add({
           name: "live_compact_recall",
-          description: "Retrieve exact text from a Live Compact checkpoint in this session. Use the reference printed in the checkpoint and continue with nextOffset as needed.",
+          description: "Retrieve exact text from a Live Compact checkpoint in this session. Use the reference printed in the checkpoint and continue with nextOffset as needed. Optional query performs a case-sensitive literal search within that reference from offset and returns the first match with bounded context.",
           options: { codemode: false },
           input: {
             type: "object",
@@ -47,13 +47,15 @@ export default Plugin.define({
               reference: { type: "string", pattern: "^lc1_[0-9a-f]{32}$" },
               offset: { type: "integer", minimum: 0, description: "Zero-based Unicode code point offset in the original text." },
               limit: { type: "integer", minimum: 1, maximum: maxRecallCodePoints },
+              query: { type: "string", minLength: 1, maxLength: maxRecallQueryCodePoints,
+                description: "Optional literal text to find from offset. Returns matchOffset, matchLength, a bounded context page and nextQueryOffset." },
             },
             required: ["reference"],
             additionalProperties: false,
           },
           execute: async (input, { sessionID }) => {
-            const { reference, offset, limit } = input as { reference: string; offset?: number; limit?: number }
-            const result = await restore(store, sessionID, reference, offset, limit)
+            const { reference, offset, limit, query } = input as { reference: string; offset?: number; limit?: number; query?: string }
+            const result = await restore(store, sessionID, reference, offset, limit, query)
             metrics.report(sessionID, { event: "recall", success: result.status === "ok" })
             return { content: JSON.stringify(result) }
           },

@@ -51,6 +51,28 @@ function fixture(groups: number[], width = 160, tail = "Keep recent work intact.
   return { messages, available, suffix }
 }
 
+function truncatedReadFixture(paths: string[]) {
+  const messages: Message[] = [user("user_prefix")]
+  const available: (Candidate & { index: number })[] = []
+  for (const [index, path] of paths.entries()) {
+    const id = `call_${index}`, messageID = `msg_${index}`
+    const lines = Array.from({ length: 24 }, (_, line) => `${line + 11}: const record = "${"x".repeat(160)}";`)
+    const text = [`Read file ${path}, lines 11-34`, ...lines,
+      `[Output truncated. Continue reading with offset: 35]`].join("\n")
+    messages.push({ role: "assistant", id: messageID,
+      content: [{ type: "tool-call", id, name: "read", input: { path } }] })
+    const resultIndex = messages.length
+    messages.push({ role: "tool", content: [{ type: "tool-result", id, name: "read",
+      result: { type: "text", value: text } }] })
+    available.push({ index: resultIndex, identity: { sessionID, messageID, callID: id, partID: id, tool: "read" },
+      tool: { type: "tool", id, name: "read", time: { created: 1, completed: 2 },
+        state: { status: "completed", input: { path, offset: 11 }, metadata: { truncated: true },
+          content: [{ type: "text", text }] } } })
+  }
+  messages.push(user("user_tail"))
+  return { messages, available, suffix: suffixSizes({ messages } as SessionContext) }
+}
+
 const record = (span: Span): RecoveryRecord => ({ ...span, version: 1, active: true })
 const prefix = (messages: Message[], spans: Span[]) => hashText(JSON.stringify(messages.slice(0, spans[0]!.start)))
 const recipe = (span: Pick<Span, "checkpoint">): { version: 1; replacements: { messageOffset: number; partIndex: number; text: string }[] } => JSON.parse(span.checkpoint)
@@ -723,4 +745,101 @@ test("legacy single-card span archives still replay, while unknown identity vers
   assert.equal(result[1]!.content[0]!.type, "text")
   assert.equal(result[0], source.messages[0])
   assert.equal(result.at(-1), source.messages.at(-1))
+})
+
+test("span 检查点保留 read 截断提示与长路径读取坐标且不暴露完整长路径", () => {
+  const paths = [`src/${"nested/".repeat(40)}long-a.ts`, `src/${"nested/".repeat(40)}long-b.ts`]
+  const { messages, available, suffix } = truncatedReadFixture(paths)
+  const spans = planSpans(sessionID, messages, available, suffix, options)
+  assert.equal(spans.length, 1)
+  const entries = recipe(spans[0]!).replacements.map(entry => entry.text)
+  assert.equal(entries.length, 2)
+  entries.forEach((text, index) => {
+    assert.ok(text.includes("lines 11-34"), "长路径下仍保留准确读取坐标")
+    assert.ok(text.includes("[Output truncated. Continue reading with offset: 35]"), "保留继续读取提示")
+    assert.ok(!text.includes(paths[index]!), "长路径仍按摘要长度截断，不暴露完整路径")
+    assert.ok(text.includes("…"))
+  })
+  const result = applySpans(messages, spans.map(record), prefix(messages, spans))!
+  assert.ok(result)
+  for (const index of [2, 4]) {
+    const part = result[index]!.content[0]!
+    assert.equal(part.type, "tool-result")
+    assert.equal(part.result.type, "text")
+    const value = part.result.value
+    assert.ok(typeof value === "string")
+    assert.ok(value.includes("lines 11-34"))
+    assert.ok(value.includes("[Output truncated. Continue reading with offset: 35]"))
+  }
+})
+
+test("span 检查点保留 glob 与 grep 截断提示", () => {
+  const messages: Message[] = [user("user_prefix")]
+  const available: (Candidate & { index: number })[] = []
+  const globNotice = "(Results are truncated: showing first 120 results. Consider using a more specific path or pattern.)"
+  const globPaths = Array.from({ length: 120 }, (_, index) =>
+    `C:\\source\\components\\${"nested\\".repeat(7)}example-${index}.tsx`)
+  const globText = [...globPaths, "", globNotice].join("\n")
+  messages.push({ role: "assistant", id: "msg_glob",
+    content: [{ type: "tool-call", id: "glob", name: "glob", input: { pattern: "**/*.tsx" } }] })
+  const globIndex = messages.length
+  messages.push({ role: "tool", content: [{ type: "tool-result", id: "glob", name: "glob",
+    result: { type: "text", value: globText } }] })
+  available.push({ index: globIndex, identity: { sessionID, messageID: "msg_glob", callID: "glob", partID: "glob", tool: "glob" },
+    tool: { type: "tool", id: "glob", name: "glob", time: { created: 1, completed: 2 }, state: {
+      status: "completed", input: { pattern: "**/*.tsx" }, metadata: { count: 120, truncated: true },
+      content: [{ type: "text", text: globText }] } } })
+  const grepNotice = "(Results are truncated: showing first 120 results. Consider using a more specific path or pattern.)"
+  const grepText = ["Found 120 matches", "src/a.ts:",
+    ...Array.from({ length: 120 }, (_, index) => `  Line ${index + 1}: ${"match ".repeat(20)}`),
+    "", grepNotice].join("\n")
+  messages.push({ role: "assistant", id: "msg_grep",
+    content: [{ type: "tool-call", id: "grep", name: "grep", input: { pattern: "match" } }] })
+  const grepIndex = messages.length
+  messages.push({ role: "tool", content: [{ type: "tool-result", id: "grep", name: "grep",
+    result: { type: "text", value: grepText } }] })
+  available.push({ index: grepIndex, identity: { sessionID, messageID: "msg_grep", callID: "grep", partID: "grep", tool: "grep" },
+    tool: { type: "tool", id: "grep", name: "grep", time: { created: 1, completed: 2 }, state: {
+      status: "completed", input: { pattern: "match" }, metadata: { matches: 120, truncated: true },
+      content: [{ type: "text", text: grepText }] } } })
+  messages.push(user("user_tail"))
+  const spans = planSpans(sessionID, messages, available, suffixSizes({ messages } as SessionContext), options)
+  assert.equal(spans.length, 1)
+  const checkpoint = recipe(spans[0]!).replacements.map(entry => entry.text).join("\n")
+  assert.ok(checkpoint.includes(globNotice), "保留 glob 截断提示")
+  assert.ok(checkpoint.includes(grepNotice), "保留 grep 截断提示")
+  assert.ok(checkpoint.includes("Found 120 matches"), "保留 grep 匹配总数")
+})
+
+test("span 检查点放不下时跳过该条目并继续压缩其他结果", () => {
+  const source = fixture([2], 160)
+  const reportLine = `error TS2322: ${"long diagnostic ".repeat(700)}`
+  const command = "tsc --pretty false"
+  const shellMessageID = "msg_report", shellCallID = "call_report"
+  const shellCall: Message = { role: "assistant", id: shellMessageID,
+    content: [{ type: "tool-call", id: shellCallID, name: "shell", input: { command } }] }
+  const shellResult: Message = { role: "tool", id: "msg_report_result",
+    content: [{ type: "tool-result", id: shellCallID, name: "shell", result: { type: "text", value: reportLine } }] }
+  const messages: Message[] = [source.messages[0]!, shellCall, shellResult, ...source.messages.slice(1, -1),
+    source.messages.at(-1)!]
+  const shellCandidate: Candidate & { index: number } = {
+    index: 2,
+    identity: { sessionID, messageID: shellMessageID, callID: shellCallID, partID: shellCallID, tool: "shell" },
+    tool: { type: "tool", id: shellCallID, name: "shell", time: { created: 1, completed: 2 }, state: {
+      status: "completed", input: { command }, metadata: { exit: 1, truncated: false },
+      content: [{ type: "text", text: reportLine }] } },
+  }
+  const available = [shellCandidate, ...source.available.map(candidate => ({ ...candidate, index: candidate.index + 2 }))]
+  const suffix = suffixSizes({ messages } as SessionContext)
+  const spans = planSpans(sessionID, messages, available, suffix, options)
+  assert.equal(spans.length, 1)
+  assert.equal(spans[0]!.start, 3, "超大条目被跳过，片段从后续可放下的结果开始")
+  assert.equal(spans[0]!.end, 7)
+  assert.ok(!spans[0]!.original.includes("long diagnostic"))
+  assert.ok(!spans[0]!.checkpoint.includes("long diagnostic"))
+  assert.equal(recipe(spans[0]!).replacements.length, 2)
+  const result = applySpans(messages, spans.map(record), prefix(messages, spans))!
+  assert.ok(result)
+  assert.equal(result[1], messages[1], "被跳过的调用保持原样")
+  assert.equal(result[2], messages[2], "放不下的报告结果保持原样")
 })

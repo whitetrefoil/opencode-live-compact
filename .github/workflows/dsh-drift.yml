@@ -1,0 +1,22 @@
+name: DSH upstream drift
+
+# 仅手动触发，只读检查上游稳定版与默认分支，不自动合并。
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  dsh-drift:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Check upstream stable release and default branch
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: node scripts/check-dsh-drift.ts

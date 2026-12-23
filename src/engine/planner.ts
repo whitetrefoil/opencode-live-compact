@@ -20,10 +20,20 @@ export interface PlannerOptions {
   readonly diagnostics?: PlanningDiagnostics;
   /** Parsed from this cycle's unchanged snapshot; never retained across awaits or turns. */
   readonly eligibleResults?: ReadonlyMap<Candidate, EligibleResult>;
+  /** 重建后缀 tokens 与净省 tokens 的可选上限；未设置或非法值表示不限制。 */
+  readonly maxCacheRebuildRatio?: number;
 }
 
 export function recordPlanEvaluation(options: PlannerOptions): void {
   if (options.diagnostics) options.diagnostics.evaluatedBatches++;
+}
+
+/** 预算只约束完整方案，不在候选阶段剪枝，从而保留可由组合满足预算的次优方案。 */
+export function withinCacheRebuildBudget(saved: number, suffix: number, ratio: number | undefined): boolean {
+  if (ratio === undefined) return true;
+  if (!Number.isFinite(ratio) || ratio < 0) return true;
+  if (!Number.isFinite(saved) || saved <= 0 || !Number.isFinite(suffix) || suffix < 0) return false;
+  return suffix <= ratio * saved;
 }
 
 export function scorePlan(saved: number, suffix: number): number {
@@ -53,10 +63,12 @@ export function planCuts(candidates: readonly Candidate[], options: PlannerOptio
       const suffix = Math.max(0, cut.cacheSuffixTokens - prior.saved);
       const score = scorePlan(saved, suffix);
       recordPlanEvaluation(options);
-      if (score > bestScore) {
+      if (score > bestScore && withinCacheRebuildBudget(saved, suffix, options.maxCacheRebuildRatio)) {
         bestScore = score;
         best = selected;
       }
+      // Keep the largest later savings even if this partial plan exceeds the
+      // budget alone: an earlier cut can still make the combined plan feasible.
       if (!later[size] || saved > later[size]!.saved) later[size] = { head: selected, saved };
     }
   }

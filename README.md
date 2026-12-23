@@ -43,7 +43,7 @@ flowchart LR
 2. **Choose small cuts.** Combine eligible adjacent results into a completed span, or shorten an individual result. The current minimum is 1,000 source tokens; each replacement must reduce both estimated tokens and serialized size.
 3. **Back up before changing anything.** Store exact originals in private session directories. If preservation fails, keep the original context.
 4. **Save a stable replacement.** Preserve reasoning, tool calls, call/result pairs, message order, and the prefix before the cut. OpenCode persists and reuses the smaller window.
-5. **Recall details when needed.** Checkpoints include a reference for `live_compact_recall`. Recall returns exact archived text without a summarization call.
+5. **Recall details when needed.** Checkpoints include a reference for `live_compact_recall`. Recall returns exact archived text without a summarization call. An optional case-sensitive literal `query` searches within that one reference from `offset` and returns the first match with a bounded context page.
 
 The goal is **lower context growth with useful prompt-cache reuse**. Editing a suffix can still cause cache misses, so fewer prompt tokens alone do not establish lower cost.
 
@@ -53,6 +53,7 @@ The goal is **lower context growth with useful prompt-cache reuse**. Editing a s
 - Reasoning, tool-call arguments, identifiers, and valid call/result relationships.
 - Unsupported or ambiguous output, failure details, existing checkpoints, and their active recovery references.
 - Any parallel tool round that contains a protected, unsupported, or otherwise unrewritable result: no new span is archived from that round. The protected result stays in context unchanged — excluding it from a span archive is not redaction.
+- Checkpoint excerpts keep read coordinates and truncation notices intact: a long read path is shortened within the excerpt budget without dropping its `lines`/`entries` suffix, and an entry that exceeds the 8,000-code-point span budget is skipped rather than truncated around protected coordinates or widening the budget.
 
 OpenCode's automatic compaction stays enabled. The plugin can resume after native compaction. Switching provider or model uses OpenCode's fallback to original history.
 
@@ -103,6 +104,7 @@ Replace the path with your checkout. On Windows, use a path such as `E:/projects
 | Retained checkpoint text | Up to 8,000 Unicode code points per span |
 | Recent tool rounds preserved | 3 |
 | Maximum cuts per completed-turn cycle | 3 |
+| Cache-rebuild ratio limit (`maxCacheRebuildRatio`) | unset (no limit) |
 | Recovery budget across sessions | 256 MiB |
 | Extra model calls for local reductions | 0 |
 
@@ -122,9 +124,13 @@ Recall reports `missing`, `expired`, `unreadable`, or `storage-unavailable` when
 npm run typecheck
 npm test
 npm run test:integration
+npm run test:compatibility
+npm run check:dsh-drift
 ```
 
 Integration tests launch stock OpenCode **2.2.6 or 2.6.7** (the gate accepts only those two) with a local scripted provider. They verify completed-turn timing, prefix preservation, exact recall, restart, backup failure, and continued operation after native compaction without paid model calls. Shell exit notices follow each host's format — `Exited with code N` on 2.2.6, `Exit code: N` on 2.6.7 — and are accepted only when the whole notice matches strictly and equals the recorded exit code.
+
+`npm run test:compatibility` builds, then installs each gated version into an isolated prefix under `.runs/host-compatibility/` (the first install needs the npm registry) and runs the integration suite against that exact binary. `npm run check:dsh-drift` only reports whether the original DSH upstream has moved from the recorded baseline (exit `0` current, `1` update found, `2` network/API error) and never merges or writes. See [upstream differences and host-interface evaluation](docs/architecture.md#upstream-differences) and [benchmarks](benchmarks/README.md).
 
 The benchmark runner supports four suites:
 

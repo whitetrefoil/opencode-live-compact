@@ -51,6 +51,8 @@
     "typecheck": "tsc --noEmit",
     "test": "npm run build && node --test \"tests/*.test.ts\"",
     "test:integration": "npm run build && node --test tests/plugin.integration.ts",
+    "test:compatibility": "npm run build && node scripts/check-host-compatibility.ts",
+    "check:dsh-drift": "node scripts/check-dsh-drift.ts",
     "benchmark": "node benchmarks/run.ts",
     "prepack": "npm run build"
   },

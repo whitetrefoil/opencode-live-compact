@@ -5,7 +5,7 @@ import type { Config } from "../config.ts"
 import { eligibleResult, replaceToolText, matchingExitNotice } from "../engine/eligibility.ts"
 import { reportCommand } from "../engine/shell-report.ts"
 import type { EligibleResult } from "../engine/eligibility.ts"
-import { createPlanningDiagnostics, planCuts, scorePlan } from "../engine/planner.ts"
+import { createPlanningDiagnostics, planCuts, scorePlan, withinCacheRebuildBudget } from "../engine/planner.ts"
 import type { Candidate } from "../engine/planner.ts"
 import { applySpans, planSpans, isSpanCheckpoint } from "../engine/span.ts"
 import type { Collector } from "../metrics/collector.ts"
@@ -181,6 +181,7 @@ export function replacementHooks(ctx: Context, config: Config, store: RecoverySt
       }).sort((a, b) => a.index - b.index)
       if (!available.length) return skip("no-eligible-history", counts)
       const options = { minimumSourceTokens: config.minimumSourceTokens, maxCutsPerCycle: config.maxCutsPerCycle,
+        ...(config.maxCacheRebuildRatio !== undefined && { maxCacheRebuildRatio: config.maxCacheRebuildRatio }),
         estimateTokens, eligibleResults }
       const alternatives = { individual: createPlanningDiagnostics(), spans: createPlanningDiagnostics() }
       const spanBatch = config.compactSpans ? planSpans(sessionID, request.messages, available, suffix,
@@ -191,10 +192,14 @@ export function replacementHooks(ctx: Context, config: Config, store: RecoverySt
         contextTokens: measured ?? total, scoreUnit: "prefix-weighted-savings", durationMs: performance.now() - started })
       const spanSaved = spanBatch.reduce((sum, span) => sum + span.saved, 0)
       const individualSaved = individual.reduce((sum, cut) => sum + cut.estimatedSavingsTokens, 0)
-      const useSpans = spanBatch.length > 0 && scorePlan(spanSaved, spanBatch[0]!.suffix) >=
-        scorePlan(individualSaved, individual[0]?.cacheSuffixTokens ?? 0)
+      const spanFeasible = spanBatch.length > 0 &&
+        withinCacheRebuildBudget(spanSaved, spanBatch[0]!.suffix, config.maxCacheRebuildRatio)
+      const individualFeasible = individual.length > 0 &&
+        withinCacheRebuildBudget(individualSaved, individual[0]!.cacheSuffixTokens, config.maxCacheRebuildRatio)
+      const useSpans = spanFeasible && (!individualFeasible ||
+        scorePlan(spanSaved, spanBatch[0]!.suffix) >= scorePlan(individualSaved, individual[0]!.cacheSuffixTokens))
       const spans = useSpans ? spanBatch : []
-      const cuts = useSpans ? [] : individual
+      const cuts = useSpans ? [] : individualFeasible ? individual : []
       if (!spans.length && !cuts.length) return reportDecision("insufficient-savings")
       const saved = useSpans ? spanSaved : individualSaved
       const rebuilt = useSpans ? spans[0]!.suffix : cuts[0]!.cacheSuffixTokens

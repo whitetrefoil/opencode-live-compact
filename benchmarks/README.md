@@ -160,6 +160,17 @@ Costs include model attempts and repairs and are OpenCode estimates, not billing
 
 If Original OpenCode never compacts automatically, or event timing is incomplete, the native compaction comparison is **inconclusive**. A complete event stream does not establish user-blocked latency. Smaller prompts alone do not prove lower cost or preserved correctness.
 
+## Host compatibility matrix and DSH drift check
+
+```sh
+npm run test:compatibility
+npm run check:dsh-drift
+```
+
+`test:compatibility` builds the plugin, then for each gated host version (**2.2.6** and **2.6.7**, derived from `benchmarks/runner/opencode.ts`) installs `@opencode/cli@<version>` into the isolated prefix `.runs/host-compatibility/<version>/` (npm cache under `.runs/host-compatibility/npm-cache/`), verifies the binary's `--version`, and runs the integration suite against that exact binary via `OPENCODE_BIN` / `OPENCODE_EXPECTED_VERSION`. The first install needs network access to the npm registry; a cached binary is reused only after version verification and is reinstalled on mismatch. If either version fails, the command exits `1` after attempting both. This document does not claim a green compatibility run.
+
+`check:dsh-drift` is a read-only GitHub API check against the baseline recorded in `scripts/check-dsh-drift.ts` (original DSH `Tranquillitatis-Lab/dsh-live-compact` **v1.2.1 @ `fe2bd667…`**). Exit codes: `0` current, `1` update found (prints compare links for the latest stable tag and default-branch HEAD), `2` network/API error. An optional `GITHUB_TOKEN`/`GH_TOKEN` raises API limits. CI mirrors this split: `compatibility.yml` runs the matrix on push/PR/manual, while `dsh-drift.yml` is manual-only. To update the baseline manually: open the printed compare links, review and adapt deliberately (the original DSH is a different codebase; this repository's git `upstream` remote points to the Haoming9527 port, not the original DSH), update `DSH_BASELINE` (`tag` + `commit`) in `scripts/check-dsh-drift.ts`, then re-run until it reports `CURRENT`. See the [upstream differences and host-interface evaluation appendix](../docs/architecture.md#upstream-differences) in `docs/architecture.md` (Chinese). Historical results above remain 2.2.6-only measurements.
+
 ## Measure local plugin overhead without a model
 
 This separate diagnostic compares two plugin implementations on identical real repository file reads. It uses real recovery files and integrity checks, with an in-memory stand-in for OpenCode's history, storage, and queue APIs. It measures local hook processing, **not stock-host event duration, user-visible waiting, API cost, or cache hits**.
