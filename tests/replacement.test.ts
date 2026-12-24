@@ -577,6 +577,45 @@ test("请求前缀含无 id 用户记忆消息时个体替换仍可应用", asyn
   assert.equal(toolResultText(output, "call_recent"), "recent result")
 })
 
+test("首个持久 user 消息含已标记 phase reminder 时个体替换仍可应用", async (t) => {
+  const oldText = readText("src/old.ts", 180, 120)
+  const f = await floorFixture(t, {
+    compactSpans: false, protectedToolRounds: 1, maxCutsPerCycle: 1,
+    rounds: [
+      { id: "call_old", text: oldText, path: "src/old.ts" },
+      { id: "call_recent", text: "recent result", path: "src/recent.ts" },
+    ],
+  })
+  // context 请求的首个持久 user 消息带有精确标记的 phase-reminder part；
+  // compaction event 中该 part 已被 bridge 剥离，其余历史相同。
+  const first = f.messages[0]! as Extract<SessionContext["messages"][number], { role: "user" }>
+  const reminder = {
+    type: "text", synthetic: true, text: "<system-reminder>phase guidance</system-reminder>",
+    metadata: { "oh-my-opencode-slim.phaseReminder": true },
+  } as unknown as typeof first.content[number]
+  f.request.messages = [
+    { ...first, content: [...first.content, reminder] },
+    ...f.messages.slice(1),
+  ]
+  f.hooks.context(f.request)
+  await f.hooks.idle({ sessionID, background: [] })
+  assert.equal(f.queued.length, 1)
+  const decision = f.measurements.findLast(value => value.event === "planning")
+  assert.ok(decision?.event === "planning")
+  assert.equal(decision.strategy, "individual")
+  f.appendHistory({ id: f.queued[0]!, type: "compaction", status: "running" })
+  const event = { ...f.request, messages: f.messages } as SessionCompaction
+  await f.hooks.compaction(event)
+  assert.equal(event.result?.metadata?.liveCompact, "replacement-v1")
+  assert.ok(!f.measurements.some(value => value.event === "fallback" && value.operation === "replacement-prefix-changed"))
+  const output = event.result!.native!.messages as SessionContext["messages"]
+  assert.equal(output[0], f.messages[0], "未改的持久 user 消息应保留 compaction 视图的原始对象")
+  assert.ok(!JSON.stringify(output).includes("phase guidance"), "已剥离的 reminder 不应被补回替换结果")
+  assert.ok(!JSON.stringify(output).includes("oh-my-opencode-slim.phaseReminder"), "替换结果不应包含 reminder 标记")
+  const oldAfter = toolResultText(output, "call_old")
+  assert.ok(oldAfter && oldAfter.includes("[Live Compact omitted "))
+})
+
 test("含无 id 用户记忆消息时修改持久 user 消息仍拒绝替换", async (t) => {
   const oldText = readText("src/old.ts", 180, 120)
   const f = await floorFixture(t, {

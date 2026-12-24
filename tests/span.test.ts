@@ -11,7 +11,7 @@ import type { Candidate, PlannerOptions } from "../src/engine/planner.ts"
 import { eligibleResult } from "../src/engine/eligibility.ts"
 import type { EligibleResult } from "../src/engine/eligibility.ts"
 import { estimateTokens, suffixSizes } from "../src/hooks/context.ts"
-import { canonicalHistoryMessages, canonicalPrefixHash, hashText, recoveryReference } from "../src/recovery/integrity.ts"
+import { canonicalHistoryMessages, canonicalHistoryView, canonicalPrefixHash, hashText, recoveryReference } from "../src/recovery/integrity.ts"
 import { RecoveryStore, type RecoveryRecord } from "../src/recovery/store.ts"
 
 type Message = SessionContext["messages"][number]
@@ -226,6 +226,32 @@ test("canonical prefix hash 忽略无 id 的 request-local user 消息但保留�
   const changedMemory: Message[] = structuredClone(messages)
   changedMemory[0] = { role: "user", content: [{ type: "text", text: "different injected memory" }] }
   assert.equal(canonicalPrefixHash(changedMemory, changedMemory.length), expected)
+})
+
+test("前缀哈希忽略带 phase-reminder 标记的 text part 但保留普通与未标记 synthetic part", () => {
+  const persisted = user("user_prefix")
+  const assistant: Message = { role: "assistant", id: "msg_prefix", content: [{ type: "text", text: "Prefix answer." }] }
+  const base: Message[] = [persisted, assistant]
+  const baseHash = canonicalPrefixHash(base, base.length)
+  const persistedUser = persisted as Extract<Message, { role: "user" }>
+  const withPart = (part: Record<string, unknown>): Message[] => [{
+    ...persistedUser,
+    content: [...persistedUser.content, part as unknown as typeof persistedUser.content[number]],
+  }, assistant]
+  const tagged = withPart({ type: "text", synthetic: true, text: "<system-reminder>phase guidance</system-reminder>",
+    metadata: { "oh-my-opencode-slim.phaseReminder": true } })
+  assert.equal(canonicalPrefixHash(tagged, tagged.length), baseHash,
+    "仅带精确 phase-reminder 标记的 text part 有无不应改变前缀哈希")
+  assert.deepEqual(canonicalHistoryMessages(tagged), canonicalHistoryMessages(base),
+    "规范化投影应过滤已标记的 phase-reminder part")
+  assert.deepEqual(canonicalHistoryView(tagged).canonical, canonicalHistoryView(base).canonical,
+    "canonicalHistoryView 应与前缀哈希走同一过滤投影")
+  const ordinary = withPart({ type: "text", text: "An ordinary extra instruction." })
+  assert.notEqual(canonicalPrefixHash(ordinary, ordinary.length), baseHash,
+    "普通 text part 有无必须改变前缀哈希")
+  const unmarkedSynthetic = withPart({ type: "text", synthetic: true, text: "<system-reminder>other guidance</system-reminder>" })
+  assert.notEqual(canonicalPrefixHash(unmarkedSynthetic, unmarkedSynthetic.length), baseHash,
+    "未标记的 synthetic part 有无必须改变前缀哈希")
 })
 
 test("applySpans 在请求前缀含无 id 用户记忆消息时仍可回放", () => {

@@ -33,6 +33,20 @@ function setField(out: Record<string, unknown>, key: string, value: unknown): vo
   if (value !== undefined) out[key] = value;
 }
 
+// omo-slim 排在本插件之前时，会向首个持久 user 消息追加一个带
+// `metadata["oh-my-opencode-slim.phaseReminder"] === true` 标记的 text part，
+// 而其 compaction bridge 会把该 part 剥离后再发压缩请求。两视图因此只差这一
+// transient part。仅在规范化投影中过滤它（与无持久 id 的请求级 user 消息同等
+// 对待），真实消息不删、替换输出不变；普通 text part、未标记的 synthetic part
+// 或标记值不精确为 true 的 part 仍照常参与哈希并安全回退。
+function isPhaseReminderPart(part: HostPart): boolean {
+  const raw = part as unknown as Record<string, unknown>;
+  if (raw["type"] !== "text") return false;
+  const metadata = raw["metadata"];
+  if (metadata === null || typeof metadata !== "object") return false;
+  return (metadata as Record<string, unknown>)["oh-my-opencode-slim.phaseReminder"] === true;
+}
+
 function canonicalPart(part: HostPart): Record<string, unknown> {
   const raw = part as unknown as Record<string, unknown>;
   const out: Record<string, unknown> = { type: raw["type"] };
@@ -102,7 +116,9 @@ export function canonicalHistoryMessage(message: HostMessage): HostMessage {
   setField(out, "id", raw["id"]);
   setField(out, "role", raw["role"]);
   const content = raw["content"];
-  out["content"] = Array.isArray(content) ? content.map(part => canonicalPart(part as HostPart)) : [];
+  out["content"] = Array.isArray(content)
+    ? content.filter(part => !isPhaseReminderPart(part as HostPart)).map(part => canonicalPart(part as HostPart))
+    : [];
   setField(out, "providerMetadata", providerMetadataOf(raw));
   return out as unknown as HostMessage;
 }
@@ -143,7 +159,8 @@ export function canonicalHistoryView(messages: readonly HostMessage[]): Canonica
 
 /**
  * 计算用于回放校验的前缀哈希。宿主在请求中注入的用户级临时消息（如记忆上下文）没有持久 id，
- * 也不存在于权威压缩历史中，因此只忽略它们；其余消息按宿主语义字段投影，
+ * 也不存在于权威压缩历史中，因此只忽略它们；带 phase-reminder 精确标记的
+ * transient text part 同样只在投影中忽略；其余消息按宿主语义字段投影，
  * 忽略其他插件在 `context` 阶段附加的 `sessionID`/`agent`/`cache` 等非语义字段，
  * 持久消息的 `id`、`role`、顺序、`content` 语义字段与 `providerMetadata` 仍严格参与哈希。
  */
