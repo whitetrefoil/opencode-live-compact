@@ -195,6 +195,23 @@ export function eligibleResult(candidate: Candidate): EligibleResult | undefined
 }
 
 type WireToolResult = ToolMessage["content"][number];
+type WireMessage = SessionContext["messages"][number];
+
+/** 含媒体 part 或工具文件结果的消息；这类消息本身永不作为替换目标。 */
+export function messageContainsMedia(message: WireMessage): boolean {
+  return message.content.some((part) => part.type === "media" ||
+    (part.type === "tool-result" && part.result.type === "content" &&
+      part.result.value.some((item) => item.type === "file")));
+}
+
+/** 最后一个含媒体消息的下标（不存在时为 -1）；其下标及之前的目标一律不参与压缩。 */
+export function lastMediaMessageIndex(messages: readonly WireMessage[]): number {
+  let last = -1;
+  for (let index = 0; index < messages.length; index++) {
+    if (messageContainsMedia(messages[index]!)) last = index;
+  }
+  return last;
+}
 
 /** The stock host renders nonzero shell output as [original stdout, exit notice]. */
 export function visibleToolText(part: WireToolResult): { text: string; exit?: number } | undefined {

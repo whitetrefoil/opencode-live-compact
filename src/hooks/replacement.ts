@@ -3,7 +3,7 @@ import type { Context } from "@opencode/plugin/promise/plugin"
 import type { SessionCompaction, SessionContext, SessionIdle } from "@opencode/plugin/promise/session"
 import type { Config } from "../config.ts"
 import { isHistoricalCheckpoint } from "../engine/checkpoint.ts"
-import { eligibleResult, replaceToolText, matchingExitNotice } from "../engine/eligibility.ts"
+import { eligibleResult, replaceToolText, matchingExitNotice, lastMediaMessageIndex } from "../engine/eligibility.ts"
 import { reportCommand } from "../engine/shell-report.ts"
 import type { EligibleResult } from "../engine/eligibility.ts"
 import { createPlanningDiagnostics, planCuts, scorePlan, withinCacheRebuildBudget } from "../engine/planner.ts"
@@ -130,9 +130,10 @@ export function replacementHooks(ctx: Context, config: Config, store: RecoverySt
       const history = await ctx.session.context({ sessionID })
       const turn = history.findLast((entry) => entry.type === "assistant" || entry.type === "idle")
       if (turn?.type !== "assistant" || turn.error || !sameModel(turn.model, request.model)) return skip("unfinished-or-model-changed")
+      // system 仍整会话跳过；媒体不再一票否决，只把最后一个媒体消息及其之前内容留在不可变前缀。
       if (history.some((entry) => entry.type === "system") || request.messages.some((message) =>
-        message.role === "system" || message.content.some((part) => part.type === "media" ||
-          (part.type === "tool-result" && part.result.type === "content" && part.result.value.some((item) => item.type === "file"))))) return skip("protected-instructions-or-media")
+        message.role === "system")) return skip("protected-instructions-or-media")
+      const mediaFloor = lastMediaMessageIndex(request.messages)
       const measured = completedTurnTokens(history, history.length, request)
       if (measured !== undefined && measured < config.minimumContextTokens) return skip("below-context-threshold")
       // Other hooks may edit this request. Measure its final view once, at idle.
@@ -157,7 +158,7 @@ export function replacementHooks(ctx: Context, config: Config, store: RecoverySt
         ...Array.from(visible.values(), item => isSpanCheckpoint(item.text) || isHistoricalCheckpoint(item.text) ? item.index : -1),
       )
       const counts = { protected: config.protectedToolRounds ? rounds.slice(-config.protectedToolRounds).flat().length : 0,
-        beforeCheckpoint: 0, changed: 0, unsupported: 0, eligible: 0,
+        beforeCheckpoint: 0, beforeMedia: 0, changed: 0, unsupported: 0, eligible: 0,
         sourceBelowMinimum: 0, sourceAtOrAboveMinimum: 0, sourceTokens: 0 }
       // Share parsing only while both planners inspect this same synchronous snapshot.
       // Queued application still rereads and verifies authoritative history and backups.
@@ -167,6 +168,8 @@ export function replacementHooks(ctx: Context, config: Config, store: RecoverySt
         if (protectedIDs.has(messageID)) return []
         const match = visible.get(pairKey(messageID, callID))
         if (!match) { counts.changed++; return [] }
+        // 个体与 span 共用这份 available：媒体边界在此统一过滤，媒体之前候选不进入任一规划路径。
+        if (match.index <= mediaFloor) { counts.beforeMedia++; return [] }
         if (match.index <= floor) { counts.beforeCheckpoint++; return [] }
         const source = eligibleResult(candidate)
         if (!source) { counts.unsupported++; return [] }
@@ -334,6 +337,10 @@ export function replacementHooks(ctx: Context, config: Config, store: RecoverySt
           i === partIndex ? replaceToolText(part, checkpoint) : part) }
         return message
       })
+      // 应用期复核媒体边界：以 event 视图为准，所有媒体必须位于最早实际替换消息之前；
+      // 排队后进入切点或其后后缀的媒体一律全量回放（个体与 span 共用同一校验）。
+      const firstChanged = messages.findIndex((message, index) => message !== event.messages[index])
+      if (firstChanged < 0 || lastMediaMessageIndex(event.messages) >= firstChanged) return preserve("replacement-context-changed")
       // Recheck authoritative tool states after queueing. Preserve entire active
       // rounds, including calls, reasoning and any partial results.
       const active = activeToolMessages(history)

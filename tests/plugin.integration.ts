@@ -46,10 +46,65 @@ function result(request: ChatRequest, id: string) {
   return request.messages.find((message) => message.role === "tool" && message.tool_call_id === id);
 }
 
+// 从 OpenAI-compatible 请求中提取全部图片 data URL（协议无关，不预设 part 形状）。
+function imageDataUrls(request: ChatRequest): string[] {
+  const urls = JSON.stringify(request.messages).match(/data:image\/[a-zA-Z0-9.+-]+;base64,[A-Za-z0-9+/=]+/g) ?? [];
+  return [...new Set(urls)];
+}
+
+const mediaRemovalHint = /(?:does not support|unsupported|not supported|omitted|removed|skipped|dropped|budget)[^\n]{0,60}(?:image|media|picture|photo)|(?:image|media|picture|photo)[^\n]{0,60}(?:does not support|unsupported|not supported|omitted|removed|skipped|dropped|budget)/i;
+
+function assertNoMediaRemovalHint(request: ChatRequest) {
+  // 只扫描 user 消息（含宿主注入的 synthetic reminder）：检查点文本本身含 omitted、
+  // read 伴随文本两版不一致，system prompt 也可能合法提及媒体能力，均不作提示信号。
+  const text = request.messages.filter((message) => message.role === "user")
+    .map((message) => contentText(message) ?? "").join("\n");
+  assert.doesNotMatch(text, mediaRemovalHint, "宿主不应提示图片不受支持或被媒体预算移除");
+}
+
+// 把宿主内部媒体表示（data URL 或 base64 资产）归一为 data URL 语义键，两门禁版本通用。
+function mediaSemanticKey(value: unknown): string | undefined {
+  if (typeof value === "string") return value;
+  if (!value || typeof value !== "object") return undefined;
+  const record = value as Record<string, unknown>;
+  const source = record["source"] && typeof record["source"] === "object"
+    ? record["source"] as Record<string, unknown> : undefined;
+  const direct = [record["uri"], record["url"], record["data"], source?.["uri"], source?.["url"], source?.["data"]]
+    .find((item) => typeof item === "string") as string | undefined;
+  if (!direct) return undefined;
+  if (direct.startsWith("data:")) return direct;
+  const mediaType = [record["mediaType"], record["mime"], source?.["mediaType"], source?.["mime"]]
+    .find((item) => typeof item === "string") as string | undefined;
+  return mediaType ? `data:${mediaType};base64,${direct}` : direct;
+}
+
+function nativeMediaKeys(messages: readonly SessionContext["messages"][number][]): string[] {
+  const keys: string[] = [];
+  const push = (value: unknown) => {
+    const key = mediaSemanticKey(value);
+    if (key) keys.push(key);
+  };
+  for (const message of messages) {
+    for (const part of message.content) {
+      if (part.type === "media") push((part as unknown as Record<string, unknown>)["media"]);
+      else if (part.type === "tool-result" && part.result.type === "content") {
+        for (const item of part.result.value) if (item.type === "file") push(item);
+      }
+    }
+  }
+  return keys;
+}
+
 function stageNumber(request: ChatRequest): number | undefined {
-  const user = request.messages.findLast((message) => message.role === "user");
-  const match = contentText(user)?.match(/^lc-integration-stage-(\d+)$/);
-  return match ? Number(match[1]) : undefined;
+  // 从后往前寻找确实包含完整阶段文本的 user 消息：read 图片后的 lowering 可能把图片
+  // 作为新的 image-only user 消息追加在末尾，它没有阶段文本，不能遮蔽真正的阶段消息。
+  for (let index = request.messages.length - 1; index >= 0; index--) {
+    const message = request.messages[index]!;
+    if (message.role !== "user") continue;
+    const match = contentText(message)?.match(/^lc-integration-stage-(\d+)$/);
+    if (match) return Number(match[1]);
+  }
+  return undefined;
 }
 
 function writeCompletion(response: ServerResponse, request: ChatRequest, sequence: number, toolCall?: ToolCall, text = "Verified offline fixture checkpoint.", reasoning?: string) {
@@ -93,6 +148,14 @@ const ingressDefaultStage = 32;
 const ingressDefaultReadID = "call_lc_ingress_default_read";
 const ingressDefaultRecallID = "call_lc_ingress_default_recall";
 const ingressLargeQuery = "ingress-large-target-marker-7f3a9c";
+// 媒体场景阶段避开既有 1-26/30-32：27 媒体前文本、28 read 图片、29 媒体后文本、33 压缩后跟进。
+const mediaBeforeStage = 27;
+const mediaImageStage = 28;
+const mediaAfterStage = 29;
+const mediaFollowStage = 33;
+const mediaImageReadID = "call_lc_media_pixel";
+// 极小合成 1x1 PNG（69 bytes，chunk CRC 与 IDAT Adler32 均经标准库校验）；不在断言中硬编码其 base64 的宿主规范化结果。
+const mediaPixelPNGBase64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC";
 const reasoningText = (id: string) => `Inspect ${id} before continuing the offline fixture. Preserve this reasoning exactly. 🔍`;
 const archiveMarker = /\[Live Compact omitted .* reference (lc1_[0-9a-f]{32}) and offset (\d+) /;
 // A roomy fixture model makes any accidental near-capacity trigger observable.
@@ -114,8 +177,10 @@ async function scriptedProvider(span = false, reads = 5, reasoning = false) {
       for await (const chunk of incoming) chunks.push(chunk);
       const request = JSON.parse(Buffer.concat(chunks).toString()) as ChatRequest;
       const stage = stageNumber(request);
-      if (!stage || !request.tools?.some((tool) => tool.function.name === "read")) {
-        const compaction = request.messages.some((message) => contentText(message)?.includes("<template>\n## Objective"));
+      // 先按模板标记识别手动 compaction：其请求可能携带旧阶段文本并暴露 read 工具，
+      // 不能被 stageNumber 误判为普通 primary 请求而返回非摘要文本。
+      const compaction = request.messages.some((message) => contentText(message)?.includes("<template>\n## Objective"));
+      if (compaction || !stage || !request.tools?.some((tool) => tool.function.name === "read")) {
         if (compaction) compactionRequests.push(request);
         writeCompletion(response, request, nextResponse++, undefined, compaction ? "## Objective\n- Exercise the offline coding fixtures." : undefined);
         return;
@@ -136,6 +201,19 @@ async function scriptedProvider(span = false, reads = 5, reasoning = false) {
           call = { id, name: "read", input: { path: `fixture-${index}.ts` } };
           break;
         }
+      }
+      if (stage === mediaBeforeStage || stage === mediaAfterStage) {
+        const count = stage === mediaBeforeStage ? 2 : 5;
+        const offset = stage === mediaBeforeStage ? 0 : 2;
+        for (let index = 1; index <= count; index++) {
+          const id = readID(stage, index);
+          if (result(request, id)) continue;
+          call = { id, name: "read", input: { path: `fixture-${index + offset}.ts` } };
+          break;
+        }
+      }
+      if (stage === mediaImageStage && !result(request, mediaImageReadID)) {
+        call = { id: mediaImageReadID, name: "read", input: { path: "pixel.png" } };
       }
       if (stage === 22 || stage === 24) {
         for (const [id, command] of [["call_tap", "node --test --test-reporter=tap sample.mjs"],
@@ -285,7 +363,8 @@ function assertTransition(previous: ChatRequest, next: ChatRequest, previousStag
 
 async function writePluginFixture(root: string, directory: string, baseURL: string, compactSpans: boolean, reads = 5,
   options: Record<string, unknown> = {},
-  modelCost = { input: 0, output: 0, cache: { read: 0, write: 0 } }) {
+  modelCost = { input: 0, output: 0, cache: { read: 0, write: 0 } },
+  inputCapabilities: readonly string[] = ["text"]) {
   await mkdir(directory);
   const pluginRoot = process.env.OPENCODE_PLUGIN_DIR ?? fileURLToPath(new URL("../", import.meta.url));
   await writeFile(join(directory, "opencode.json"), JSON.stringify({
@@ -295,7 +374,7 @@ async function writePluginFixture(root: string, directory: string, baseURL: stri
         package: "@opencode/ai/providers/openai-compatible",
         settings: { baseURL: baseURL },
         models: Object.fromEntries(["fixture", "alternate"].map((id) => [id, {
-          capabilities: { tools: true, input: ["text"], output: ["text"] }, limit: { context: fixtureContextTokens, output: 4096 },
+          capabilities: { tools: true, input: [...inputCapabilities], output: ["text"] }, limit: { context: fixtureContextTokens, output: 4096 },
           type: "chat", cost: [modelCost],
         }])),
       },
@@ -1233,6 +1312,129 @@ test("stock OpenCode L1 ingress shortens the first visible result, supports find
       }
     });
   } finally {
+    await provider.close();
+  }
+});
+
+test("宿主含图片窗口中仅压缩最后媒体之后的文本并保留后续请求媒体", { timeout: 90_000 }, async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "lc-media-host-"));
+  t.after(() => rm(root, { recursive: true, force: true, maxRetries: 3 }));
+  const provider = await scriptedProvider(false);
+  const directory = join(root, "workspace");
+  const signal = AbortSignal.any([t.signal, AbortSignal.timeout(85_000)]);
+  let host: Awaited<ReturnType<typeof startOpenCode>> | undefined;
+  try {
+    // 默认 protectedToolRounds / minimumContextTokens：媒体前回合总请求不足门槛，
+    // 媒体后回合跨过门槛且最早两条读结果不在默认保护的最后三轮内。
+    await writePluginFixture(root, directory, provider.baseURL, false, 7, {},
+      { input: 0, output: 0, cache: { read: 0, write: 0 } }, ["text", "image"]);
+    await writeFile(join(directory, "pixel.png"), Buffer.from(mediaPixelPNGBase64, "base64"));
+    host = await startOpenCode({ directory, profile: join(root, "profile"), signal, offline: true });
+    const { client } = host;
+    await waitForModel(client, signal);
+    const session = await client.session.create({ title: "Media window", model: { providerID: "local", id: "fixture" } }, { signal });
+    const sessionID = session.id;
+    const run = async (stage: number) => {
+      const finished = await prompt(client, sessionID, stage, signal);
+      assert.deepEqual(provider.errors, []);
+      assert.equal(finished.outcome, "succeeded", `stage ${stage}`);
+      const requests = provider.requests.get(stage);
+      assert.ok(requests?.length, `stage ${stage} made no requests`);
+      return requests;
+    };
+
+    const beforeRequests = await run(mediaBeforeStage);
+    assert.equal(beforeRequests.length, 3, "two reads and the final answer");
+    const beforeOrigin = beforeRequests.at(-1)!;
+    const beforeText = [1, 2].map(index => contentText(result(beforeOrigin, readID(mediaBeforeStage, index))));
+    for (const text of beforeText) {
+      assert.ok(text);
+      assert.doesNotMatch(text, archiveMarker);
+    }
+
+    const imageRequests = await run(mediaImageStage);
+    assert.equal(imageRequests.length, 2, "pixel read and the final answer");
+    const imageOrigin = imageRequests.at(-1)!;
+    const presentedImages = imageDataUrls(imageOrigin);
+    assert.ok(presentedImages.length >= 1, "host should present the read image to an image-capable model");
+    assertNoMediaRemovalHint(imageOrigin);
+
+    const afterRequests = await run(mediaAfterStage);
+    assert.equal(afterRequests.length, 6, "five reads and the final answer");
+    const afterOrigin = afterRequests.at(-1)!;
+    // 以首次宿主规范化后的真实请求为基准，不硬编码输入 PNG 的 base64（两门禁版本可能重编码）。
+    const baselineImages = imageDataUrls(afterOrigin);
+    assert.ok(baselineImages.length >= 1, "the persisted pre-compaction request should still carry the image");
+    const baselineImage = baselineImages[0]!;
+    assert.ok(presentedImages.includes(baselineImage), "the same host-normalized image should be presented across turns");
+    assertNoMediaRemovalHint(afterOrigin);
+    for (const request of beforeRequests) {
+      for (let index = 1; index <= 2; index++) {
+        const text = contentText(result(request, readID(mediaBeforeStage, index)));
+        if (text) assert.doesNotMatch(text, archiveMarker, "媒体前 originating 回合必须看到完整原文");
+      }
+    }
+    for (const request of afterRequests) {
+      for (let index = 1; index <= 5; index++) {
+        const text = contentText(result(request, readID(mediaAfterStage, index)));
+        if (text) assert.doesNotMatch(text, archiveMarker, "媒体后 originating 回合必须看到完整原文");
+      }
+    }
+
+    let nativeMessages: SessionContext["messages"] | undefined;
+    for (;;) {
+      const history = await client.session.context({ sessionID }, { signal });
+      const durable = history.find(entry => entry.type === "compaction" && entry.status === "completed" &&
+        entry.metadata?.liveCompact === "replacement-v1" && Array.isArray(entry.native?.messages));
+      if (durable?.type === "compaction" && durable.status === "completed" &&
+        durable.metadata?.liveCompact === "replacement-v1" && Array.isArray(durable.native?.messages)) {
+        nativeMessages = durable.native.messages as unknown as SessionContext["messages"];
+        break;
+      }
+      await delay(200, undefined, { signal });
+    }
+    assert.ok(nativeMessages);
+    assert.equal(provider.compactionRequests.length, 0, "local maintenance must not request a model summary");
+    // native.messages 中的媒体语义应与首次宿主规范化后的图片一致（不比较两版 read 伴随文本）。
+    assert.ok(nativeMediaKeys(nativeMessages).includes(baselineImage),
+      "native.messages should preserve the host-normalized media payload");
+
+    const followRequests = await run(mediaFollowStage);
+    const next = followRequests[0]!;
+    assert.ok(imageDataUrls(next).includes(baselineImage),
+      "the next OpenAI-compatible request should still carry the same image data URL");
+    assertNoMediaRemovalHint(next);
+    for (const [index, text] of beforeText.entries()) {
+      assert.equal(contentText(result(next, readID(mediaBeforeStage, index + 1))), text,
+        "text before the last media must remain uncompressed");
+    }
+    for (const index of [1, 2]) {
+      const id = readID(mediaAfterStage, index);
+      const before = contentText(result(afterOrigin, id));
+      const after = contentText(result(next, id));
+      assert.ok(before && after);
+      assert.match(after, archiveMarker, "the earliest text after the last media should be compressed");
+      assert.ok(after.length < before.length);
+    }
+    for (const index of [3, 4, 5]) {
+      assert.deepEqual(result(next, readID(mediaAfterStage, index)), result(afterOrigin, readID(mediaAfterStage, index)),
+        "protected recent results remain unchanged");
+    }
+
+    const metrics = (await readFile(join(root, "metrics.jsonl"), "utf8")).trim().split("\n")
+      .map(line => JSON.parse(line)).filter(row => row.sessionID === sessionID);
+    assert.ok(!metrics.some(row => row.event === "planning" && row.reason === "protected-instructions-or-media"),
+      "media must not veto the whole session");
+    const admitted = metrics.find(row => row.event === "planning" && row.reason === "admitted");
+    assert.ok(admitted, "media-after text should be admitted under default thresholds");
+    assert.equal(admitted.strategy, "individual");
+    assert.ok((admitted.counts?.beforeMedia ?? 0) >= 1, "pre-media candidates should be excluded by the media boundary");
+    const replacement = metrics.find(row => row.event === "replacement");
+    assert.ok(replacement?.count >= 1 && replacement.estimatedSavedTokens > 0);
+    assert.equal(provider.compactionRequests.length, 0);
+    assert.deepEqual(provider.errors, []);
+  } finally {
+    await host?.close();
     await provider.close();
   }
 });

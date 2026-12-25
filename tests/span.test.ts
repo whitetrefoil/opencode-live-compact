@@ -1163,6 +1163,128 @@ test("回放保留目标 part 的 cache 与 providerMetadata 等原始字段", (
   assert.equal(result[0], source.messages[0], "未修改消息保持原引用")
 })
 
+const MEDIA_SENTINEL = "media-sentinel-payload"
+
+function mediaUserMessage(): Message {
+  return { role: "user", id: "msg_media", content: [{
+    type: "media",
+    media: { source: { type: "base64", data: MEDIA_SENTINEL, mediaType: "image/png" } },
+    filename: "media.png",
+  }] } as unknown as Message
+}
+
+function mediaToolFileMessage(): Message {
+  return { role: "tool", content: [{ type: "tool-result", id: "call_media_file", name: "read",
+    result: { type: "content", value: [{ type: "file", uri: `file://${MEDIA_SENTINEL}.png`, mime: "image/png" }] } }] } as unknown as Message
+}
+
+test("媒体 part 前缀哈希保留全部自有语义字段并按既有规则归一 providerMetadata", () => {
+  const base: Message[] = [user("user_prefix"), mediaUserMessage()]
+  const baseHash = canonicalPrefixHash(base, base.length)
+  const projected = canonicalHistoryMessages(base)[1]!.content[0] as unknown as Record<string, unknown>
+  assert.equal(projected["filename"], "media.png")
+  assert.ok(JSON.stringify(projected).includes(MEDIA_SENTINEL), "媒体载荷应进入规范化投影")
+  assert.deepEqual(Object.keys(projected), ["type", "filename", "media"],
+    "media 顶层字段应按稳定排序写入投影（type 在首、其余按 key 排序）")
+
+  const reordered = structuredClone(base)
+  const mediaPart = reordered[1]!.content[0]! as unknown as Record<string, unknown>
+  const rebuilt: Record<string, unknown> = {}
+  for (const key of Object.keys(mediaPart).reverse()) rebuilt[key] = mediaPart[key]
+  const reorderedUser = reordered[1] as Extract<Message, { role: "user" }>
+  reordered[1] = { ...reorderedUser, content: [rebuilt as unknown as typeof reorderedUser.content[number]] }
+  assert.equal(canonicalPrefixHash(reordered, reordered.length), baseHash,
+    "media 顶层字段仅插入顺序不同不应改变哈希")
+
+  const withCache = structuredClone(base)
+  Object.assign(withCache[1]!.content[0]!, { cache: { type: "ephemeral" } })
+  assert.equal(canonicalPrefixHash(withCache, withCache.length), baseHash,
+    "仅 cache 字段变化不应改变媒体前缀哈希")
+
+  const withField = structuredClone(base)
+  Object.assign(withField[1]!.content[0]!, { detailLevel: "high" })
+  assert.notEqual(canonicalPrefixHash(withField, withField.length), baseHash,
+    "媒体新增自有语义字段必须改变哈希，避免未来字段漏检")
+
+  const changedFilename = structuredClone(base)
+  Object.assign(changedFilename[1]!.content[0]!, { filename: "other.png" })
+  assert.notEqual(canonicalPrefixHash(changedFilename, changedFilename.length), baseHash,
+    "媒体文件名变化必须改变哈希")
+
+  const meta = { openai: { itemId: "media-1" } }
+  const withMetadata = structuredClone(base)
+  Object.assign(withMetadata[1]!.content[0]!, { providerMetadata: meta })
+  const withNative = structuredClone(withMetadata)
+  const nativePart = withNative[1]!.content[0]! as unknown as Record<string, unknown>
+  nativePart["native"] = nativePart["providerMetadata"]
+  delete nativePart["providerMetadata"]
+  assert.equal(canonicalPrefixHash(withNative, withNative.length),
+    canonicalPrefixHash(withMetadata, withMetadata.length), "native 应与等价 providerMetadata 归一一致")
+  const changedMeta = structuredClone(withMetadata)
+  Object.assign(changedMeta[1]!.content[0]!, { providerMetadata: { openai: { itemId: "media-2" } } })
+  assert.notEqual(canonicalPrefixHash(changedMeta, changedMeta.length),
+    canonicalPrefixHash(withMetadata, withMetadata.length), "providerMetadata 值变化必须改变哈希")
+})
+
+test("span 规划只覆盖最后一个媒体消息之后的片段且归档不含媒体", async (t) => {
+  const kinds = [["用户媒体", mediaUserMessage], ["工具文件结果", mediaToolFileMessage]] as const
+  for (const [label, makeMedia] of kinds) await t.test(label, async () => {
+    const source = fixture([2, 2])
+    const mediaIndex = 5
+    const messages = [...source.messages]
+    messages.splice(mediaIndex, 0, makeMedia())
+    const available = source.available.map(candidate => ({
+      ...candidate, index: candidate.index >= mediaIndex ? candidate.index + 1 : candidate.index,
+    }))
+    const spans = planSpans(sessionID, messages, available,
+      suffixSizes({ messages } as SessionContext), options)
+    assert.equal(spans.length, 1, "媒体之前的完整片段不得生成 span，媒体之后的片段应生成一个 span")
+    const span = spans[0]!
+    assert.ok(span.start > mediaIndex, "span 起点必须位于媒体之后")
+    assert.ok(!span.original.includes(MEDIA_SENTINEL), "span 原文不得包含媒体数据")
+    assert.ok(!span.checkpoint.includes(MEDIA_SENTINEL), "span recipe 不得包含媒体数据")
+    const result = applySpans(messages, spans.map(record), prefix(messages, spans))
+    assert.ok(result, "媒体位于前缀时 span 应可回放")
+    assert.equal(result[mediaIndex], messages[mediaIndex], "媒体消息应保持原引用")
+    assert.equal(JSON.stringify(result[2]), JSON.stringify(messages[2]), "媒体之前的工具结果应原样保留")
+    assert.ok(JSON.stringify(result).includes(spanMarker), "媒体之后的工具结果应被检查点替换")
+
+    const sourceAfterOnly = fixture([2, 2])
+    const tailMediaIndex = sourceAfterOnly.messages.length - 1
+    const messagesAfterOnly = [...sourceAfterOnly.messages]
+    messagesAfterOnly.splice(tailMediaIndex, 0, makeMedia())
+    assert.deepEqual(planSpans(sessionID, messagesAfterOnly, sourceAfterOnly.available,
+      suffixSizes({ messages: messagesAfterOnly } as SessionContext), options), [],
+      "最后一个媒体之后没有合格文本时不得为媒体之前的文本生成 span")
+  })
+})
+
+test("span 规划能看见被规范化视图过滤的无 id 媒体消息", () => {
+  const source = fixture([2, 2])
+  const mediaIndex = 5
+  const noIDMedia = { role: "user", content: [{
+    type: "media",
+    media: { source: { type: "base64", data: MEDIA_SENTINEL, mediaType: "image/png" } },
+    filename: "media.png",
+  }] } as unknown as Message
+  const messages = [...source.messages]
+  messages.splice(mediaIndex, 0, noIDMedia)
+  // 调用方未预过滤：available 仍包含媒体之前的候选，规划须靠原始坐标边界自行排除。
+  const available = source.available.map(candidate => ({
+    ...candidate, index: candidate.index >= mediaIndex ? candidate.index + 1 : candidate.index,
+  }))
+  const spans = planSpans(sessionID, messages, available,
+    suffixSizes({ messages } as SessionContext), options)
+  assert.equal(spans.length, 1, "无 id 媒体之前的片段不得生成 span（边界须在原始坐标上计算）")
+  assert.ok(spans[0]!.start > mediaIndex)
+  assert.ok(!spans[0]!.original.includes(MEDIA_SENTINEL), "span 原文不得包含媒体数据")
+  assert.ok(!spans[0]!.checkpoint.includes(MEDIA_SENTINEL), "span recipe 不得包含媒体数据")
+  const result = applySpans(messages, spans.map(record), prefix(messages, spans))
+  assert.ok(result, "媒体仅存在于原始视图时 span 仍应可回放")
+  assert.equal(result[mediaIndex], messages[mediaIndex], "无 id 媒体消息应保持原引用")
+  assert.equal(JSON.stringify(result[2]), JSON.stringify(messages[2]), "媒体之前的工具结果应原样保留")
+})
+
 test("旧格式前缀哈希分支由 role 在前的持久 user 独立命中", () => {
   const source = fixture([2])
   // 显式以 role 在 id 之前的字面量构造持久 user，使旧逐字哈希与新投影哈希确实不同，

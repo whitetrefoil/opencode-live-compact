@@ -73,10 +73,16 @@ function canonicalPart(part: HostPart): Record<string, unknown> {
       setField(out, "result", raw["result"]);
       setField(out, "providerExecuted", raw["providerExecuted"]);
       break;
-    case "media":
-      setField(out, "media", raw["media"]);
-      setField(out, "filename", raw["filename"]);
+    case "media": {
+      // media 是全字段兜底的明确例外：不沿用已知 part 剔除 metadata 的口径，全部自有字段
+      // （含 metadata）都参与哈希，仅剔除 cache 并按既有规则归一 native/providerMetadata；
+      // 顶层 key 按稳定排序写入，避免仅字段插入顺序不同造成跨视图假失配。嵌套值内部顺序不重排。
+      for (const key of Object.keys(raw).sort()) {
+        if (key === "type" || key === "cache" || key === "native" || key === "providerMetadata") continue;
+        setField(out, key, raw[key]);
+      }
       break;
+    }
     case "compaction":
       setField(out, "provider", raw["provider"]);
       setField(out, "id", raw["id"]);
@@ -89,7 +95,7 @@ function canonicalPart(part: HostPart): Record<string, unknown> {
       setField(out, "previous", raw["previous"]);
       break;
     default:
-      // 未知 part 类型的安全兜底：保留该 part 的全部自有可枚举字段（仅剔除 cache，
+      // 未知 part 类型的安全兜底：保留全部自有可枚举字段（仅剔除 cache，
       // native 按宿主规则归一为 providerMetadata）。未来宿主新增的任何语义字段都不会
       // 被静默丢弃；两侧只要有差异哈希就不等并安全回退，不会误判为一致。
       for (const key of Object.keys(raw)) {
@@ -107,7 +113,9 @@ function canonicalPart(part: HostPart): Record<string, unknown> {
  * 只保留 `id`/`role`/`content`/`providerMetadata`（含 `native` 归一）；
  * 其他插件在 `context` 阶段附加的 `sessionID`/`agent` 以及已知 part 上的
  * `cache`/`metadata` 等非语义字段被剔除（未知 part 保留全部自有字段、仅剔除
- * `cache` 并归一 `native`，避免未来新增语义字段造成的假一致）。投影结果仅用于
+ * `cache` 并归一 `native`，避免未来新增语义字段造成的假一致；media part 是
+ * 明确例外：含 `metadata` 在内的全部自有顶层字段参与哈希、仅剔除 `cache` 并
+ * 归一 `native`，顶层 key 稳定排序，见 `canonicalPart`）。投影结果仅用于
  * 哈希与归档原文，不能用来替换回传宿主的原始消息（回传仍须基于原始对象做局部替换）。
  */
 export function canonicalHistoryMessage(message: HostMessage): HostMessage {

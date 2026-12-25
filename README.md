@@ -51,7 +51,8 @@ The goal is **lower context growth with useful prompt-cache reuse**. Editing a s
 
 ### What stays protected
 
-- User requirements, system instructions, active or interrupted work, and recent tool rounds.
+- User requirements, system instructions, active or interrupted work, and recent tool rounds. Sessions with chronological system instruction updates skip L2 for the whole session.
+- Media messages (a `media` part or a tool result containing a `file` item): the last such message and everything before it stay in the immutable prefix, and only eligible text after it can be cut. Media is never a cut target and never enters a span archive; if media appears at or after the first changed message during application, the full context is replayed unchanged.
 - Reasoning, tool-call arguments, identifiers, and valid call/result relationships.
 - Unsupported or ambiguous output, failure details, existing checkpoints, and their active recovery references.
 - Any parallel tool round that contains a protected, unsupported, or otherwise unrewritable result: no new span is archived from that round. The protected result stays in context unchanged — excluding it from a span archive is not redaction.

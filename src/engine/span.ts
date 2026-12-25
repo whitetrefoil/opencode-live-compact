@@ -3,7 +3,7 @@ import { canonicalHistoryView, canonicalPrefixHash, hashText, recoveryReference 
 import { tokensAfterPart } from "../hooks/context.ts"
 import type { PreserveInput, RecoveryRecord } from "../recovery/store.ts"
 import type { EligibleResult } from "./eligibility.ts"
-import { canRewriteToolResult, eligibleResult, visibleToolText, replaceToolText, matchingExitNotice } from "./eligibility.ts"
+import { canRewriteToolResult, eligibleResult, visibleToolText, replaceToolText, matchingExitNotice, lastMediaMessageIndex } from "./eligibility.ts"
 import type { Candidate, PlannerOptions } from "./planner.ts"
 import { recordPlanEvaluation, scorePlan, withinCacheRebuildBudget } from "./planner.ts"
 import { spanMarker, isSpanCheckpoint, hasOmittedCheckpoint } from "./checkpoint.ts"
@@ -157,9 +157,14 @@ export function planSpans(sessionID: string, messages: readonly Message[], avail
     candidates.set(id, candidates.has(id) ? undefined : candidate)
   }
   const placeholderReference = "lc1_" + "0".repeat(32)
+  // 片段起点必须位于最后一个媒体消息之后：区间原文不得夹带媒体，起点在媒体之前的整段一律排除，
+  // 即使调用方把媒体之前的候选也传入 available（与个体路径共用同一边界）。
+  // 边界在原始 messages 上计算（无持久 id 的 user 媒体会被规范化视图过滤、canonical 里看不见），
+  // 再经 canonicalToRaw 把片段起点折算回原始坐标比较。
+  const mediaFloor = lastMediaMessageIndex(messages)
   const groups = units(canonical, new Set(available.map(candidate => candidate.identity.messageID))).flatMap(group => {
     // 混合片段只要含受保护或不应归档的并行结果，就默认不生成整段归档；旧记录回放不受此限制。
-    if (!group.archivable) return []
+    if (!group.archivable || canonicalToRaw[group.start]! <= mediaFloor) return []
     let matched = 0
     const entries = group.targets.flatMap(target => {
       const candidate = candidates.get(key(target.index, target.callID))
