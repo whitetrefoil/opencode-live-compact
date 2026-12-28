@@ -40,7 +40,7 @@ flowchart LR
 ```
 
 1. **检查已完成的工作。** 默认在上下文达到 20,000 token 后开始检查。正在进行的工作和最近三个工具轮次保持完整。
-2. **选择安全的小幅缩减。** 可以收短单个结果，也可以把相邻的合格内容组成一个已完成片段。当前默认每刀至少涉及 1,000 个来源 token；替换后必须同时减少估算 token 和序列化字节数。
+2. **选择安全的小幅缩减。** 可以收短单个结果，也可以把相邻的合格内容组成一个已完成片段。当前默认每刀至少涉及 1,000 个来源 token；替换后必须同时减少估算 token 和序列化字节数。两条路径共用同一规范化保留后缀估算，用于排序与可选的 `maxCacheRebuildRatio` 预算（默认未设置，即不限制）。可选的 `childFirstTurnMinimumContextTokens`（安全整数 1–2,000,000）只提高子会话首轮的检查门槛、绝不降低常规门槛，且仅在可靠确认时生效（首个执行段仅一条初始 user、无此前 idle/compaction/续接、有效 `parentID` 且非 fork、有效窗口（已知正 `context` 上限与存在时可用正 `input` 上限中更紧者）高于提高后门槛、上下文未达该窗口 75%）；未设置、非法或任一环节不确定时，仍用常规门槛。
 3. **先备份，再修改。** 所选片段的精确原文（持久消息的宿主语义字段，不含请求级注入与 hook 附加字段）保存在私有的会话目录中。保存失败，就不应用这次压缩。
 4. **保持稳定的上下文。** 推理内容、工具调用、调用与结果配对、消息顺序及切点前的前缀保持不变。前缀哈希（`canonicalPrefixHash`）忽略没有持久 `id` 的请求级临时 `user` 消息，并只比较宿主语义字段（忽略其他插件在 `context` 阶段附加的 `sessionID`/`agent`/`cache` 等字段）；切点之前的前缀或所选片段内，带持久 `id` 的 `user` 消息、其他消息的内容或 ID、`providerMetadata` 或顺序变化仍会导致回放校验失败并保留完整上下文。OpenCode 保存并复用较小的上下文窗口。
 5. **需要时恢复细节。** 检查点附有 `live_compact_recall` 引用，可以取回精确原文，无需额外调用模型生成摘要。可选的 `query` 可在该单个引用内从 `offset` 起做大小写敏感的字面搜索，返回首个匹配及有界上下文页。`live_compact_find` 可在本会话内按字面 `query` 或精确工具 `callID` 二选一查找引用，只返回引用/偏移位置（分页且有预算限制），供配合 recall 使用，不返回归档原文。
@@ -113,8 +113,11 @@ npm run build
 | 入站改写（`ingress`） | 关闭（`false`） |
 | 入站门槛（`ingressMinimumTokens`） | 8,000 token |
 | 缓存重建比例上限（`maxCacheRebuildRatio`） | 未设置（不限制；0、负数或非有限值也不限制） |
+| 子会话首轮门槛（`childFirstTurnMinimumContextTokens`） | 未设置（不改变；仍用上方常规门槛） |
 | 所有会话共用的恢复预算 | 256 MiB |
 | 本地缩减需要的额外模型调用 | 0 |
+
+`100,000`（用于 `childFirstTurnMinimumContextTokens`）与 `8`（用于 `maxCacheRebuildRatio`）只是可选试验值，不是默认值，也不是实测最优；这些设置不承诺省钱。
 
 可以在插件配置的 `options` 对象中覆盖这些默认值。[完整配置说明（英文）→](docs/architecture.md#configuration)
 
@@ -135,7 +138,7 @@ npm run build
 
 ## 状态与恢复诊断
 
-让 OpenCode 调用 `live_compact_status`，即可查看当前会话最近的规划或失败原因。默认会记录跳过原因，连续重复原因不刷屏；存储或回放失败会发出警告，无需开启 `diagnostics`。详细 JSONL 指标仍需开启诊断。状态结果还合并本会话的持久归档用量（记录数、字节、活跃/待提交/已退役计数与配置限额，其中 `pending` 仅计有效租约内的待提交记录），该归档视图跨重启保留，与当前插件实例内的内存统计（已应用批次/条目、估算节省含单列入站估省、召回/检索结果、跳过原因，上限 128 会话且重启清零）是两类不同数据；catalog 读取失败时返回的 `archive` 为 `{ "unavailable": true }`，内存统计仍正常返回。
+让 OpenCode 调用 `live_compact_status`，即可查看当前会话最近的规划或失败原因。默认会记录跳过原因，连续重复原因不刷屏；存储或回放失败会发出警告，无需开启 `diagnostics`。详细 JSONL 指标仍需开启诊断，下述入站/回读诊断字段也仅在开启诊断时写入。诊断行只带结构化字段，不含归档原文、查询词、callID 或原始 recall 引用：ingress 另有白名单内的 stock `tool` 名、`originalChars`/`previewChars`（Unicode 码点数）；recall 成功页另有 `offset`、`returnedChars`（本页码点数）、`totalChars`（整份归档原文的码点总长）、`hasMore`、`queryMode`，失败时仅有 `queryMode`，以及引用有效可派生时的 `archiveKey`。成功行带 `archiveKey`：它是由引用派生的 32 位小写十六进制摘要（本身不是引用，不能用于 recall）；同一归档在 ingress、各 recall 页与重启后得到同一 key，可据此关联事件，但按不同归档计数时须按 `archiveKey` 去重。状态结果还合并本会话的持久归档用量（记录数、字节、活跃/待提交/已退役计数与配置限额，其中 `pending` 仅计有效租约内的待提交记录），该归档视图跨重启保留，与当前插件实例内的内存统计（已应用批次/条目、估算节省含单列入站估省、召回/检索结果、跳过原因，上限 128 会话且重启清零）是两类不同数据；catalog 读取失败时返回的 `archive` 为 `{ "unavailable": true }`，内存统计仍正常返回。
 
 无法恢复时，工具会返回 `missing`、`expired`、`unreadable` 或 `storage-unavailable`；`offset` 为负、非整数或超出原文末尾（或 `limit` 小于 1）返回 `invalid_range`，带 `query` 搜索时从 `offset` 起无匹配返回 `no_match`、查询为空或超过 256 个码点返回 `invalid_query`；并提示重新读取源文件，不要猜测被省略的内容。其他会话的引用同样返回 `missing`，避免泄露归属信息。七天保留期只针对已退役备份，活跃引用不会因此过期。
 

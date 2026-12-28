@@ -1,6 +1,7 @@
 import { appendFile } from "node:fs/promises"
 import type { Config } from "../config.ts"
 import type { PlanningDiagnostics } from "../engine/planner.ts"
+import { validArchiveKey, validCharCount, validStockTool, type StockTool } from "./archive-key.ts"
 
 type Measurement =
   | { event: "cut" | "replacement"; count: number; strategy?: "spans" | "individual"; durationMs: number; planningMs?: number; applicationMs?: number; estimatedSavedTokens: number; estimatedCacheSuffixTokens: number; dryRun: boolean }
@@ -8,10 +9,48 @@ type Measurement =
       contextTokens?: number; scoreUnit?: "prefix-weighted-savings";
       alternatives?: { individual: PlanningDiagnostics; spans: PlanningDiagnostics } }
   | { event: "context"; messageCount: number; durationMs: number }
-  | { event: "recall"; success: boolean }
+  | { event: "recall"; success: boolean; archiveKey?: string; offset?: number; returnedChars?: number; totalChars?: number; hasMore?: boolean; queryMode?: boolean }
   | { event: "search"; success: boolean }
-  | { event: "ingress"; estimatedSavedTokens: number }
+  | { event: "ingress"; estimatedSavedTokens: number; archiveKey?: string; tool?: StockTool; originalChars?: number; previewChars?: number }
   | { event: "fallback"; operation: string }
+
+/**
+ * ingress/recall 指标的最后一道隐私门：只保留已约定的数值/布尔字段与白名单工具名、摘要格式，
+ * 其余任何字段（原文、路径、查询、原始引用、callID 等）即使由调用方误传也不会进入状态或日志行。
+ * 其他事件保持原样以兼容既有统计；totals 聚合口径不变。
+ */
+function sanitizeMeasurement(measurement: Measurement): Measurement {
+  if (measurement.event === "ingress") {
+    const out: Extract<Measurement, { event: "ingress" }> = {
+      event: "ingress",
+      estimatedSavedTokens: Number.isFinite(measurement.estimatedSavedTokens) ? measurement.estimatedSavedTokens : 0,
+    }
+    const archiveKey = validArchiveKey(measurement.archiveKey)
+    if (archiveKey !== undefined) out.archiveKey = archiveKey
+    const tool = validStockTool(measurement.tool)
+    if (tool !== undefined) out.tool = tool
+    const originalChars = validCharCount(measurement.originalChars)
+    if (originalChars !== undefined) out.originalChars = originalChars
+    const previewChars = validCharCount(measurement.previewChars)
+    if (previewChars !== undefined) out.previewChars = previewChars
+    return out
+  }
+  if (measurement.event === "recall") {
+    const out: Extract<Measurement, { event: "recall" }> = { event: "recall", success: measurement.success === true }
+    const archiveKey = validArchiveKey(measurement.archiveKey)
+    if (archiveKey !== undefined) out.archiveKey = archiveKey
+    const offset = validCharCount(measurement.offset)
+    if (offset !== undefined) out.offset = offset
+    const returnedChars = validCharCount(measurement.returnedChars)
+    if (returnedChars !== undefined) out.returnedChars = returnedChars
+    const totalChars = validCharCount(measurement.totalChars)
+    if (totalChars !== undefined) out.totalChars = totalChars
+    if (typeof measurement.hasMore === "boolean") out.hasMore = measurement.hasMore
+    if (typeof measurement.queryMode === "boolean") out.queryMode = measurement.queryMode
+    return out
+  }
+  return measurement
+}
 
 /** 当前插件实例内按会话累计的统计；只含计数与估算值，不保存会话内容。 */
 export interface CollectorTotals {
@@ -101,7 +140,8 @@ export function createCollector(config: Config) {
     return state ? { ...state, totals: snapshot } : { state: "waiting-for-completed-turn", totals: snapshot }
   }
 
-  const report = (sessionID: string, measurement: Measurement) => {
+  const report = (sessionID: string, rawMeasurement: Measurement) => {
+    const measurement = sanitizeMeasurement(rawMeasurement)
     if (measurement.event !== "context") {
       const previous = states.get(sessionID)
       states.set(sessionID, { ...previous, last: measurement,
@@ -117,6 +157,9 @@ export function createCollector(config: Config) {
         totals.delete(oldest)
       }
     }
+    // 实际写行条件：diagnostics 开启后才输出整行（metricsFile 存在时写文件，否则写控制台）；
+    // 仅设置 metricsFile 而 diagnostics 关闭时不写行，只保留上方状态与 totals 内存计数。
+    // 调用方（ingress/recall）据此跳过无输出时的整段码点扫描与摘要哈希。
     if (!config.diagnostics) {
       const reason = measurement.event === "planning" ? measurement.reason
         : measurement.event === "fallback" ? measurement.operation : undefined

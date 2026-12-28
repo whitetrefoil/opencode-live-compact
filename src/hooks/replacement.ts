@@ -14,7 +14,8 @@ import { canonicalPrefixHash, hashText } from "../recovery/integrity.ts"
 import type { RecoveryStore } from "../recovery/store.ts"
 import { completedProse, completedRounds, completedTurnTokens, pairKey, proseCandidate, visibleTargets } from "../state/reconciliation.ts"
 import { cutReceipt } from "../metrics/receipt.ts"
-import { contextSize, estimateTokens, suffixSizes, tokensAfterPart } from "./context.ts"
+import { shouldSkipForChildFirstTurn } from "./child-threshold.ts"
+import { contextSize, estimateTokens, normalizedSuffixSizes, normalizedTokensAfterPart, suffixSizes } from "./context.ts"
 
 function activeToolMessages(history: Awaited<ReturnType<Context["session"]["context"]>>) {
   return new Set(history.flatMap(entry => entry.type === "assistant" && entry.content.some(part =>
@@ -113,7 +114,7 @@ export function replacementHooks(ctx: Context, config: Config, store: RecoverySt
     })
   }
 
-  const idle = async ({ sessionID }: SessionIdle) => {
+  const idle = async ({ sessionID, background }: SessionIdle) => {
     const request = requests.get(sessionID)
     requests.delete(sessionID)
     if (!request) {
@@ -140,6 +141,22 @@ export function replacementHooks(ctx: Context, config: Config, store: RecoverySt
       const suffix = suffixSizes(request)
       const total = contextSize(request, suffix[0]!)
       if ((measured ?? total) < config.minimumContextTokens) return skip("below-context-threshold")
+      // 试验项：仅配置高于普通门槛且上下文在两者之间时才异步判定子会话首轮；
+      // 无配置（含不高于普通门槛）不等待、也无多余查询，未确认时按普通门槛继续。
+      const contextTokens = measured ?? total
+      const childThreshold = config.childFirstTurnMinimumContextTokens
+      if (childThreshold !== undefined && childThreshold > config.minimumContextTokens &&
+          contextTokens < childThreshold && await shouldSkipForChildFirstTurn({
+        threshold: childThreshold,
+        contextTokens,
+        history,
+        hasBackgroundWork: (background?.length ?? 0) > 0,
+        sessionID,
+        lookupSession: () => ctx.session.get({ sessionID }),
+        loadModel: async () => (await ctx.model.list()).data.find(item => item.id === request.model.id &&
+          item.providerID === request.model.providerID),
+      })) return skip("below-child-first-turn-threshold",
+        { childFirstTurnThreshold: childThreshold, contextTokens })
 
       const protectedIDs = activeToolMessages(history)
       const visible = visibleTargets(request.messages)
@@ -160,6 +177,8 @@ export function replacementHooks(ctx: Context, config: Config, store: RecoverySt
       const counts = { protected: config.protectedToolRounds ? rounds.slice(-config.protectedToolRounds).flat().length : 0,
         beforeCheckpoint: 0, beforeMedia: 0, changed: 0, unsupported: 0, eligible: 0,
         sourceBelowMinimum: 0, sourceAtOrAboveMinimum: 0, sourceTokens: 0 }
+      // individual 与 spans 共用同一规范化后缀估算（原始下标不变）；原始 suffix 仅继续用于上方上下文门槛总量。
+      const normalizedSuffix = normalizedSuffixSizes(request.messages)
       // Share parsing only while both planners inspect this same synchronous snapshot.
       // Queued application still rereads and verifies authoritative history and backups.
       const eligibleResults = new Map<Candidate, EligibleResult>()
@@ -180,14 +199,14 @@ export function replacementHooks(ctx: Context, config: Config, store: RecoverySt
         if (sourceTokens < config.minimumSourceTokens) counts.sourceBelowMinimum++
         else counts.sourceAtOrAboveMinimum++
         const indexed = { ...candidate, index: match.index,
-          suffixTokens: (suffix[match.index + 1] ?? 0) + tokensAfterPart(request.messages[match.index]!, match.partIndex) }
+          suffixTokens: (normalizedSuffix[match.index + 1] ?? 0) + normalizedTokensAfterPart(request.messages[match.index]!, match.partIndex) }
         eligibleResults.set(indexed, source)
         return [indexed]
       }).sort((a, b) => a.index - b.index)
       if (!available.length) return skip("no-eligible-history", counts)
       const options = { minimumSourceTokens: config.minimumSourceTokens, maxCutsPerCycle: config.maxCutsPerCycle,
         ...(config.maxCacheRebuildRatio !== undefined && { maxCacheRebuildRatio: config.maxCacheRebuildRatio }),
-        estimateTokens, eligibleResults }
+        normalizedSuffixSizes: normalizedSuffix, estimateTokens, eligibleResults }
       const alternatives = { individual: createPlanningDiagnostics(), spans: createPlanningDiagnostics() }
       const spanBatch = config.compactSpans ? planSpans(sessionID, request.messages, available, suffix,
         { ...options, diagnostics: alternatives.spans }) : []

@@ -22,6 +22,8 @@ export interface PlannerOptions {
   readonly eligibleResults?: ReadonlyMap<Candidate, EligibleResult>;
   /** 重建后缀 tokens 与净省 tokens 的可选上限；未设置或非法值表示不限制。 */
   readonly maxCacheRebuildRatio?: number;
+  /** 按原始消息下标索引的规范化后缀估算（与 individual 候选 suffixTokens 同源）；span 规划复用同一数组，未提供时 span 在规范化视图上现算。长度须为原始消息数 + 1。 */
+  readonly normalizedSuffixSizes?: readonly number[];
 }
 
 export function recordPlanEvaluation(options: PlannerOptions): void {

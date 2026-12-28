@@ -4,7 +4,8 @@ import { registerIngress } from "./hooks/ingress.ts"
 import { replacementHooks } from "./hooks/replacement.ts"
 import { watchSessionEvents } from "./hooks/session.ts"
 import { createCollector } from "./metrics/collector.ts"
-import { maxRecallCodePoints, maxRecallQueryCodePoints, restore } from "./recovery/restore.ts"
+import { archiveKeyForReference } from "./metrics/archive-key.ts"
+import { maxRecallCodePoints, maxRecallQueryCodePoints, restoreWithDiagnostics } from "./recovery/restore.ts"
 import { defaultFindMatches, findArchives, maxFindCallIDCodePoints, maxFindMatches } from "./recovery/search.ts"
 import { RecoveryStore } from "./recovery/store.ts"
 
@@ -61,8 +62,24 @@ export default Plugin.define({
           },
           execute: async (input, { sessionID }) => {
             const { reference, offset, limit, query } = input as { reference: string; offset?: number; limit?: number; query?: string }
-            const result = await restore(store, sessionID, reference, offset, limit, query)
-            metrics.report(sessionID, { event: "recall", success: result.status === "ok" })
+            // collector 仅在 diagnostics 开启时输出指标行（metricsFile 单独设置并不写行）：
+            // 关闭时不做整段计数或摘要哈希，diagnostics 只剩无扫描的区间/布尔标记，内存 totals 照常累计。
+            const { result, diagnostics } = await restoreWithDiagnostics(
+              store, sessionID, reference, offset, limit, query, { collectCounts: config.diagnostics },
+            )
+            // 指标只含摘要标识、实际回读区间与计数/布尔标记，绝不含引用、查询或原文；
+            // 派生或上报失败不得影响已成功的回读结果。失败行仅含 success、queryMode 与合法引用时的 archiveKey。
+            try {
+              const archiveKey = config.diagnostics
+                ? archiveKeyForReference("reference" in result ? result.reference : reference)
+                : undefined
+              metrics.report(sessionID, {
+                event: "recall",
+                success: result.status === "ok",
+                ...diagnostics,
+                ...(archiveKey !== undefined ? { archiveKey } : {}),
+              })
+            } catch { /* 观测失败不得改变工具结果 */ }
             return { content: JSON.stringify(result) }
           },
         })

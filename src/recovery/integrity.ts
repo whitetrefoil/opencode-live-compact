@@ -39,7 +39,7 @@ function setField(out: Record<string, unknown>, key: string, value: unknown): vo
 // transient part。仅在规范化投影中过滤它（与无持久 id 的请求级 user 消息同等
 // 对待），真实消息不删、替换输出不变；普通 text part、未标记的 synthetic part
 // 或标记值不精确为 true 的 part 仍照常参与哈希并安全回退。
-function isPhaseReminderPart(part: HostPart): boolean {
+export function isPhaseReminderPart(part: HostPart): boolean {
   const raw = part as unknown as Record<string, unknown>;
   if (raw["type"] !== "text") return false;
   const metadata = raw["metadata"];
@@ -131,7 +131,7 @@ export function canonicalHistoryMessage(message: HostMessage): HostMessage {
   return out as unknown as HostMessage;
 }
 
-function isRequestOnlyUser(message: HostMessage): boolean {
+export function isRequestOnlyUser(message: HostMessage): boolean {
   // 与既有口径一致：无持久 id（包括空字符串）的 user 消息是请求级注入，不属于权威历史。
   return message.role === "user" && !message.id;
 }

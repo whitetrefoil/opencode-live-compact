@@ -10,6 +10,7 @@ import { eligibleResult } from "../src/engine/eligibility.ts"
 import { reduce } from "../src/engine/reducer.ts"
 import { estimateTokens } from "../src/hooks/context.ts"
 import { registerIngress } from "../src/hooks/ingress.ts"
+import { archiveKeyForReference, codePointLength } from "../src/metrics/archive-key.ts"
 import type { Collector } from "../src/metrics/collector.ts"
 import { hashText, recoveryReference } from "../src/recovery/integrity.ts"
 import { restore } from "../src/recovery/restore.ts"
@@ -57,6 +58,7 @@ function readEvent(options: { path?: string; text?: string; metadata?: unknown; 
 async function harness(options: {
   config?: Record<string, unknown>
   store?: RecoveryStore | Record<string, unknown>
+  metrics?: Collector
 } = {}) {
   const hooks: { name: string; callback: (event: IngressEvent) => Promise<void> | void }[] = []
   let disposed = 0
@@ -70,7 +72,7 @@ async function harness(options: {
     },
   } as unknown as Context
   const measurements: Parameters<Collector["report"]>[1][] = []
-  const metrics: Collector = {
+  const metrics: Collector = options.metrics ?? {
     report: (_sessionID, measurement) => { measurements.push(measurement) },
     flush: async () => {},
   }
@@ -164,7 +166,7 @@ test("成功时先完成备份再替换，保留 callID、output 与 metadata，
       return store.preserve(input)
     },
   } as unknown as RecoveryStore
-  const f = await harness({ config: { ingress: true, ingressMinimumTokens: 1_000 }, store: gatedStore })
+  const f = await harness({ config: { ingress: true, diagnostics: true, ingressMinimumTokens: 1_000 }, store: gatedStore })
   assert.ok(f.result)
   assert.equal(f.hooks.length, 1)
   assert.equal(f.hooks[0]?.name, "execute.after")
@@ -200,9 +202,19 @@ test("成功时先完成备份再替换，保留 callID、output 与 metadata，
   assert.deepEqual(f.measurements, [{
     event: "ingress",
     estimatedSavedTokens: estimateTokens(source) - estimateTokens(backup.checkpoint),
+    archiveKey: archiveKeyForReference(backup.reference),
+    tool: "read",
+    originalChars: codePointLength(source),
+    previewChars: codePointLength(backup.checkpoint),
   }])
   const measured = f.measurements[0]
   assert.ok(measured?.event === "ingress" && measured.estimatedSavedTokens > 0)
+  assert.match(measured.archiveKey!, /^[0-9a-f]{32}$/)
+  assert.notEqual(measured.archiveKey, backup.reference.slice("lc1_".length), "archiveKey 不得是原引用的摘要部分本身")
+  const serialized = JSON.stringify(f.measurements)
+  assert.equal(serialized.includes(backup.reference), false, "指标不得含原始引用")
+  assert.equal(serialized.includes(readCallID), false, "指标不得含 callID")
+  assert.equal(serialized.includes("src/big.ts"), false, "指标不得含路径")
 
   const pages: string[] = []
   let offset = 0
@@ -337,7 +349,7 @@ test("shell 失败报告在两种宿主退出提示下都保留诊断、结构�
   for (const notice of ["Exited with code 1", "Exit code: 1"]) {
     const captured: PreserveInput[] = []
     const f = await harness({
-      config: { ingress: true, ingressMinimumTokens: 1 },
+      config: { ingress: true, diagnostics: true, ingressMinimumTokens: 1 },
       store: { preserve: async (input: PreserveInput) => { captured.push(input); return true } },
     })
     const output = { output: source, exitCode: 1, truncated: false }
@@ -366,6 +378,12 @@ test("shell 失败报告在两种宿主退出提示下都保留诊断、结构�
     assert.equal(event.result?.output, output)
     assert.equal(event.result?.metadata, metadata)
     assert.ok(f.measurements.some(m => m.event === "ingress" && m.estimatedSavedTokens > 0))
+    const measured = f.measurements.find(m => m.event === "ingress")
+    assert.ok(measured?.event === "ingress")
+    assert.equal(measured.tool, "shell")
+    assert.equal(measured.archiveKey, archiveKeyForReference(backup.reference))
+    assert.equal(measured.originalChars, codePointLength(source), "原文码点数不含第二段退出提示")
+    assert.equal(measured.previewChars, codePointLength(backup.checkpoint), "预览码点数不含第二段退出提示")
   }
 })
 
@@ -406,4 +424,72 @@ test("ingress 预览与超长指针采用入站措辞而非历史措辞", () => 
   assert.ok(wide)
   assert.match(wide.replacement, /oversized inbound read tool result/)
   assert.equal(wide.replacement.includes("historical"), false)
+})
+
+test("ingress 指标按 Unicode 码点计数且不含原文、路径、引用或 callID", async () => {
+  const secretToken = "秘密标记🙂SECRET_TOKEN"
+  const lines = Array.from({ length: 40 }, (_, index) =>
+    `${index + 1}: ${"🙂漢字é".repeat(12)} ${secretToken} ${"sample ".repeat(6)}`)
+  const source = [`Read file src/big.ts, lines 1-40`, ...lines].join("\n")
+  // 测试数据必须能区分码点、UTF-16 单元与 UTF-8 字节三种口径。
+  assert.notEqual([...source].length, source.length)
+  assert.notEqual([...source].length, Buffer.byteLength(source, "utf8"))
+  const captured: PreserveInput[] = []
+  const f = await harness({
+    config: { ingress: true, diagnostics: true, ingressMinimumTokens: 1 },
+    store: { preserve: async (input: PreserveInput) => { captured.push(input); return true } },
+  })
+  const event = readEvent({ text: source })
+  await f.fire(event)
+  const backup = captured[0]
+  assert.ok(backup)
+  const measured = f.measurements.find(m => m.event === "ingress")
+  assert.ok(measured?.event === "ingress")
+  assert.equal(measured.tool, "read")
+  assert.equal(measured.archiveKey, archiveKeyForReference(backup.reference))
+  assert.equal(measured.originalChars, [...source].length)
+  assert.equal(measured.previewChars, [...backup.checkpoint].length)
+  const serialized = JSON.stringify(f.measurements)
+  for (const forbidden of [secretToken, "🙂", "src/big.ts", backup.reference, readCallID, backup.checkpoint]) {
+    assert.equal(serialized.includes(forbidden), false, `指标不得包含 ${JSON.stringify(forbidden)}`)
+  }
+})
+
+test("指标上报抛错时 ingress 改写仍生效且不向工具调用方传播", async () => {
+  const captured: PreserveInput[] = []
+  const f = await harness({
+    config: { ingress: true, ingressMinimumTokens: 1_000 },
+    store: { preserve: async (input: PreserveInput) => { captured.push(input); return true } },
+    metrics: {
+      report: () => { throw new Error("metrics unavailable") },
+      flush: async () => {},
+    },
+  })
+  const event = readEvent()
+  await f.fire(event)
+  assert.ok(captured[0])
+  const content = event.result?.content as TextPart[]
+  assert.equal(content[0]?.text, captured[0]!.checkpoint, "备份成功后的替换不得被指标失败回滚")
+})
+
+test("diagnostics 未启用时 ingress 只报既有字段，不做摘要与码点计数", async () => {
+  for (const config of [
+    { ingress: true, ingressMinimumTokens: 1_000 },
+    // 仅设置 metricsFile 时 collector 实际也不写行（须 diagnostics 开启），同样不应多算。
+    { ingress: true, ingressMinimumTokens: 1_000, metricsFile: "/tmp/lc-metrics-should-not-write.jsonl" },
+  ]) {
+    const captured: PreserveInput[] = []
+    const f = await harness({
+      config,
+      store: { preserve: async (input: PreserveInput) => { captured.push(input); return true } },
+    })
+    const { text: source } = readSource()
+    const event = readEvent({ text: source })
+    await f.fire(event)
+    assert.ok(captured[0], "改写本身不受 diagnostics 开关影响")
+    assert.deepEqual(f.measurements, [{
+      event: "ingress",
+      estimatedSavedTokens: estimateTokens(source) - estimateTokens(captured[0]!.checkpoint),
+    }])
+  }
 })

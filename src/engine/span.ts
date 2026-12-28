@@ -140,12 +140,21 @@ export function planSpans(sessionID: string, messages: readonly Message[], avail
   if (!Number.isSafeInteger(limit) || limit < 1) return []
   // 规划在规范化持久视图上进行：剔除无持久 id 的注入 user 消息，并按宿主语义投影，
   // 使 context 视图算出的归档原文能与 compaction 视图逐字比对。`suffix` 参数仅为签名
-  // 兼容保留（调用方按原始 messages 计算）；内部改用同一估算口径在规范化视图上重算，
-  // 避免坐标漂移。
+  // 兼容保留并忽略（旧调用方按原始 messages 计算）。规范化后缀优先复用
+  // options.normalizedSuffixSizes（按原始下标索引，与 individual 共用一次计算，经
+  // canonicalToRaw 映射后与坐标无关、滤除消息贡献 0）；未提供或长度不符时才在规范化
+  // 视图上现算，保证直调本函数的旧调用方口径不变且不引入重复计算。
   const { canonical, canonicalToRaw, rawToCanonical } = canonicalHistoryView(messages)
+  const sharedSuffix = options.normalizedSuffixSizes?.length === messages.length + 1
+    ? options.normalizedSuffixSizes : undefined
   const canonicalSuffix = new Array<number>(canonical.length + 1).fill(0)
-  for (let index = canonical.length - 1; index >= 0; index--) {
-    canonicalSuffix[index] = canonicalSuffix[index + 1]! + 4 + tokensAfterPart(canonical[index]!, -1, options.estimateTokens)
+  if (sharedSuffix) {
+    for (let index = 0; index < canonical.length; index++) canonicalSuffix[index] = sharedSuffix[canonicalToRaw[index]!]!
+    canonicalSuffix[canonical.length] = sharedSuffix[messages.length]!
+  } else {
+    for (let index = canonical.length - 1; index >= 0; index--) {
+      canonicalSuffix[index] = canonicalSuffix[index + 1]! + 4 + tokensAfterPart(canonical[index]!, -1, options.estimateTokens)
+    }
   }
   void suffix
   const candidates = new Map<string, IndexedCandidate | undefined>()
